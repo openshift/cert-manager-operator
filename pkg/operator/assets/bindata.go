@@ -517,7 +517,8 @@ func approverPolicyResourcesService_certManagerApproverPolicyYml() (*asset, erro
 	return a, nil
 }
 
-var _approverPolicyResourcesServiceaccount_certManagerApproverPolicyYml = []byte(`apiVersion: v1
+var _approverPolicyResourcesServiceaccount_certManagerApproverPolicyYml = []byte(`---
+apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: cert-manager-approver-policy
@@ -4681,7 +4682,8 @@ func trustManagerResourcesService_trustManagerYml() (*asset, error) {
 	return a, nil
 }
 
-var _trustManagerResourcesServiceaccount_trustManagerYml = []byte(`apiVersion: v1
+var _trustManagerResourcesServiceaccount_trustManagerYml = []byte(`---
+apiVersion: v1
 kind: ServiceAccount
 automountServiceAccountToken: true
 metadata:
