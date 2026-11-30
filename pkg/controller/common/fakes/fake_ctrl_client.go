@@ -12,12 +12,8 @@ import (
 type FakeCtrlClient struct {
 	CreateStub        func(context.Context, client.Object, ...client.CreateOption) error
 	createMutex       sync.RWMutex
-	createArgsForCall []struct {
-		arg1 context.Context
-		arg2 client.Object
-		arg3 []client.CreateOption
-	}
-	createReturns struct {
+	createArgsForCall []FakeCtrlClientCreateArgs
+	createReturns     struct {
 		result1 error
 	}
 	createReturnsOnCall map[int]struct {
@@ -25,12 +21,8 @@ type FakeCtrlClient struct {
 	}
 	DeleteStub        func(context.Context, client.Object, ...client.DeleteOption) error
 	deleteMutex       sync.RWMutex
-	deleteArgsForCall []struct {
-		arg1 context.Context
-		arg2 client.Object
-		arg3 []client.DeleteOption
-	}
-	deleteReturns struct {
+	deleteArgsForCall []FakeCtrlClientDeleteArgs
+	deleteReturns     struct {
 		result1 error
 	}
 	deleteReturnsOnCall map[int]struct {
@@ -38,12 +30,8 @@ type FakeCtrlClient struct {
 	}
 	ExistsStub        func(context.Context, client.ObjectKey, client.Object) (bool, error)
 	existsMutex       sync.RWMutex
-	existsArgsForCall []struct {
-		arg1 context.Context
-		arg2 client.ObjectKey
-		arg3 client.Object
-	}
-	existsReturns struct {
+	existsArgsForCall []FakeCtrlClientExistsArgs
+	existsReturns     struct {
 		result1 bool
 		result2 error
 	}
@@ -53,12 +41,8 @@ type FakeCtrlClient struct {
 	}
 	GetStub        func(context.Context, client.ObjectKey, client.Object) error
 	getMutex       sync.RWMutex
-	getArgsForCall []struct {
-		arg1 context.Context
-		arg2 client.ObjectKey
-		arg3 client.Object
-	}
-	getReturns struct {
+	getArgsForCall []FakeCtrlClientGetArgs
+	getReturns     struct {
 		result1 error
 	}
 	getReturnsOnCall map[int]struct {
@@ -66,12 +50,8 @@ type FakeCtrlClient struct {
 	}
 	ListStub        func(context.Context, client.ObjectList, ...client.ListOption) error
 	listMutex       sync.RWMutex
-	listArgsForCall []struct {
-		arg1 context.Context
-		arg2 client.ObjectList
-		arg3 []client.ListOption
-	}
-	listReturns struct {
+	listArgsForCall []FakeCtrlClientListArgs
+	listReturns     struct {
 		result1 error
 	}
 	listReturnsOnCall map[int]struct {
@@ -79,13 +59,8 @@ type FakeCtrlClient struct {
 	}
 	PatchStub        func(context.Context, client.Object, client.Patch, ...client.PatchOption) error
 	patchMutex       sync.RWMutex
-	patchArgsForCall []struct {
-		arg1 context.Context
-		arg2 client.Object
-		arg3 client.Patch
-		arg4 []client.PatchOption
-	}
-	patchReturns struct {
+	patchArgsForCall []FakeCtrlClientPatchArgs
+	patchReturns     struct {
 		result1 error
 	}
 	patchReturnsOnCall map[int]struct {
@@ -93,12 +68,8 @@ type FakeCtrlClient struct {
 	}
 	StatusUpdateStub        func(context.Context, client.Object, ...client.SubResourceUpdateOption) error
 	statusUpdateMutex       sync.RWMutex
-	statusUpdateArgsForCall []struct {
-		arg1 context.Context
-		arg2 client.Object
-		arg3 []client.SubResourceUpdateOption
-	}
-	statusUpdateReturns struct {
+	statusUpdateArgsForCall []FakeCtrlClientStatusUpdateArgs
+	statusUpdateReturns     struct {
 		result1 error
 	}
 	statusUpdateReturnsOnCall map[int]struct {
@@ -106,12 +77,8 @@ type FakeCtrlClient struct {
 	}
 	UpdateStub        func(context.Context, client.Object, ...client.UpdateOption) error
 	updateMutex       sync.RWMutex
-	updateArgsForCall []struct {
-		arg1 context.Context
-		arg2 client.Object
-		arg3 []client.UpdateOption
-	}
-	updateReturns struct {
+	updateArgsForCall []FakeCtrlClientUpdateArgs
+	updateReturns     struct {
 		result1 error
 	}
 	updateReturnsOnCall map[int]struct {
@@ -119,32 +86,94 @@ type FakeCtrlClient struct {
 	}
 	UpdateWithRetryStub        func(context.Context, client.Object, ...client.UpdateOption) error
 	updateWithRetryMutex       sync.RWMutex
-	updateWithRetryArgsForCall []struct {
-		arg1 context.Context
-		arg2 client.Object
-		arg3 []client.UpdateOption
-	}
-	updateWithRetryReturns struct {
+	updateWithRetryArgsForCall []FakeCtrlClientUpdateWithRetryArgs
+	updateWithRetryReturns     struct {
 		result1 error
 	}
 	updateWithRetryReturnsOnCall map[int]struct {
 		result1 error
 	}
 	invocations      map[string][][]interface{}
+	callOrder        []string
 	invocationsMutex sync.RWMutex
 }
 
+// FakeCtrlClientCreateArgs holds the arguments of one call to Create.
+type FakeCtrlClientCreateArgs struct {
+	Arg1 context.Context
+	Arg2 client.Object
+	Arg3 []client.CreateOption
+}
+
+// FakeCtrlClientDeleteArgs holds the arguments of one call to Delete.
+type FakeCtrlClientDeleteArgs struct {
+	Arg1 context.Context
+	Arg2 client.Object
+	Arg3 []client.DeleteOption
+}
+
+// FakeCtrlClientExistsArgs holds the arguments of one call to Exists.
+type FakeCtrlClientExistsArgs struct {
+	Arg1 context.Context
+	Arg2 client.ObjectKey
+	Arg3 client.Object
+}
+
+// FakeCtrlClientGetArgs holds the arguments of one call to Get.
+type FakeCtrlClientGetArgs struct {
+	Arg1 context.Context
+	Arg2 client.ObjectKey
+	Arg3 client.Object
+}
+
+// FakeCtrlClientListArgs holds the arguments of one call to List.
+type FakeCtrlClientListArgs struct {
+	Arg1 context.Context
+	Arg2 client.ObjectList
+	Arg3 []client.ListOption
+}
+
+// FakeCtrlClientPatchArgs holds the arguments of one call to Patch.
+type FakeCtrlClientPatchArgs struct {
+	Arg1 context.Context
+	Arg2 client.Object
+	Arg3 client.Patch
+	Arg4 []client.PatchOption
+}
+
+// FakeCtrlClientStatusUpdateArgs holds the arguments of one call to StatusUpdate.
+type FakeCtrlClientStatusUpdateArgs struct {
+	Arg1 context.Context
+	Arg2 client.Object
+	Arg3 []client.SubResourceUpdateOption
+}
+
+// FakeCtrlClientUpdateArgs holds the arguments of one call to Update.
+type FakeCtrlClientUpdateArgs struct {
+	Arg1 context.Context
+	Arg2 client.Object
+	Arg3 []client.UpdateOption
+}
+
+// FakeCtrlClientUpdateWithRetryArgs holds the arguments of one call to UpdateWithRetry.
+type FakeCtrlClientUpdateWithRetryArgs struct {
+	Arg1 context.Context
+	Arg2 client.Object
+	Arg3 []client.UpdateOption
+}
+
 func (fake *FakeCtrlClient) Create(arg1 context.Context, arg2 client.Object, arg3 ...client.CreateOption) error {
+	var arg3Copy []client.CreateOption
+	if arg3 != nil {
+		arg3Copy = make([]client.CreateOption, len(arg3))
+		copy(arg3Copy, arg3)
+	}
 	fake.createMutex.Lock()
 	ret, specificReturn := fake.createReturnsOnCall[len(fake.createArgsForCall)]
-	fake.createArgsForCall = append(fake.createArgsForCall, struct {
-		arg1 context.Context
-		arg2 client.Object
-		arg3 []client.CreateOption
-	}{arg1, arg2, arg3})
+	fake.createArgsForCall = append(fake.createArgsForCall, FakeCtrlClientCreateArgs{arg1, arg2, arg3Copy})
 	stub := fake.CreateStub
 	fakeReturns := fake.createReturns
-	fake.recordInvocation("Create", []interface{}{arg1, arg2, arg3})
+	fake.recordInvocation("Create", []interface{}{arg1, arg2, arg3Copy})
 	fake.createMutex.Unlock()
 	if stub != nil {
 		return stub(arg1, arg2, arg3...)
@@ -171,7 +200,15 @@ func (fake *FakeCtrlClient) CreateArgsForCall(i int) (context.Context, client.Ob
 	fake.createMutex.RLock()
 	defer fake.createMutex.RUnlock()
 	argsForCall := fake.createArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakeCtrlClient) CreateArgs() []FakeCtrlClientCreateArgs {
+	fake.createMutex.RLock()
+	defer fake.createMutex.RUnlock()
+	args := make([]FakeCtrlClientCreateArgs, len(fake.createArgsForCall))
+	copy(args, fake.createArgsForCall)
+	return args
 }
 
 func (fake *FakeCtrlClient) CreateReturns(result1 error) {
@@ -198,16 +235,17 @@ func (fake *FakeCtrlClient) CreateReturnsOnCall(i int, result1 error) {
 }
 
 func (fake *FakeCtrlClient) Delete(arg1 context.Context, arg2 client.Object, arg3 ...client.DeleteOption) error {
+	var arg3Copy []client.DeleteOption
+	if arg3 != nil {
+		arg3Copy = make([]client.DeleteOption, len(arg3))
+		copy(arg3Copy, arg3)
+	}
 	fake.deleteMutex.Lock()
 	ret, specificReturn := fake.deleteReturnsOnCall[len(fake.deleteArgsForCall)]
-	fake.deleteArgsForCall = append(fake.deleteArgsForCall, struct {
-		arg1 context.Context
-		arg2 client.Object
-		arg3 []client.DeleteOption
-	}{arg1, arg2, arg3})
+	fake.deleteArgsForCall = append(fake.deleteArgsForCall, FakeCtrlClientDeleteArgs{arg1, arg2, arg3Copy})
 	stub := fake.DeleteStub
 	fakeReturns := fake.deleteReturns
-	fake.recordInvocation("Delete", []interface{}{arg1, arg2, arg3})
+	fake.recordInvocation("Delete", []interface{}{arg1, arg2, arg3Copy})
 	fake.deleteMutex.Unlock()
 	if stub != nil {
 		return stub(arg1, arg2, arg3...)
@@ -234,7 +272,15 @@ func (fake *FakeCtrlClient) DeleteArgsForCall(i int) (context.Context, client.Ob
 	fake.deleteMutex.RLock()
 	defer fake.deleteMutex.RUnlock()
 	argsForCall := fake.deleteArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakeCtrlClient) DeleteArgs() []FakeCtrlClientDeleteArgs {
+	fake.deleteMutex.RLock()
+	defer fake.deleteMutex.RUnlock()
+	args := make([]FakeCtrlClientDeleteArgs, len(fake.deleteArgsForCall))
+	copy(args, fake.deleteArgsForCall)
+	return args
 }
 
 func (fake *FakeCtrlClient) DeleteReturns(result1 error) {
@@ -263,11 +309,7 @@ func (fake *FakeCtrlClient) DeleteReturnsOnCall(i int, result1 error) {
 func (fake *FakeCtrlClient) Exists(arg1 context.Context, arg2 client.ObjectKey, arg3 client.Object) (bool, error) {
 	fake.existsMutex.Lock()
 	ret, specificReturn := fake.existsReturnsOnCall[len(fake.existsArgsForCall)]
-	fake.existsArgsForCall = append(fake.existsArgsForCall, struct {
-		arg1 context.Context
-		arg2 client.ObjectKey
-		arg3 client.Object
-	}{arg1, arg2, arg3})
+	fake.existsArgsForCall = append(fake.existsArgsForCall, FakeCtrlClientExistsArgs{arg1, arg2, arg3})
 	stub := fake.ExistsStub
 	fakeReturns := fake.existsReturns
 	fake.recordInvocation("Exists", []interface{}{arg1, arg2, arg3})
@@ -297,7 +339,15 @@ func (fake *FakeCtrlClient) ExistsArgsForCall(i int) (context.Context, client.Ob
 	fake.existsMutex.RLock()
 	defer fake.existsMutex.RUnlock()
 	argsForCall := fake.existsArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakeCtrlClient) ExistsArgs() []FakeCtrlClientExistsArgs {
+	fake.existsMutex.RLock()
+	defer fake.existsMutex.RUnlock()
+	args := make([]FakeCtrlClientExistsArgs, len(fake.existsArgsForCall))
+	copy(args, fake.existsArgsForCall)
+	return args
 }
 
 func (fake *FakeCtrlClient) ExistsReturns(result1 bool, result2 error) {
@@ -329,11 +379,7 @@ func (fake *FakeCtrlClient) ExistsReturnsOnCall(i int, result1 bool, result2 err
 func (fake *FakeCtrlClient) Get(arg1 context.Context, arg2 client.ObjectKey, arg3 client.Object) error {
 	fake.getMutex.Lock()
 	ret, specificReturn := fake.getReturnsOnCall[len(fake.getArgsForCall)]
-	fake.getArgsForCall = append(fake.getArgsForCall, struct {
-		arg1 context.Context
-		arg2 client.ObjectKey
-		arg3 client.Object
-	}{arg1, arg2, arg3})
+	fake.getArgsForCall = append(fake.getArgsForCall, FakeCtrlClientGetArgs{arg1, arg2, arg3})
 	stub := fake.GetStub
 	fakeReturns := fake.getReturns
 	fake.recordInvocation("Get", []interface{}{arg1, arg2, arg3})
@@ -363,7 +409,15 @@ func (fake *FakeCtrlClient) GetArgsForCall(i int) (context.Context, client.Objec
 	fake.getMutex.RLock()
 	defer fake.getMutex.RUnlock()
 	argsForCall := fake.getArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakeCtrlClient) GetArgs() []FakeCtrlClientGetArgs {
+	fake.getMutex.RLock()
+	defer fake.getMutex.RUnlock()
+	args := make([]FakeCtrlClientGetArgs, len(fake.getArgsForCall))
+	copy(args, fake.getArgsForCall)
+	return args
 }
 
 func (fake *FakeCtrlClient) GetReturns(result1 error) {
@@ -390,16 +444,17 @@ func (fake *FakeCtrlClient) GetReturnsOnCall(i int, result1 error) {
 }
 
 func (fake *FakeCtrlClient) List(arg1 context.Context, arg2 client.ObjectList, arg3 ...client.ListOption) error {
+	var arg3Copy []client.ListOption
+	if arg3 != nil {
+		arg3Copy = make([]client.ListOption, len(arg3))
+		copy(arg3Copy, arg3)
+	}
 	fake.listMutex.Lock()
 	ret, specificReturn := fake.listReturnsOnCall[len(fake.listArgsForCall)]
-	fake.listArgsForCall = append(fake.listArgsForCall, struct {
-		arg1 context.Context
-		arg2 client.ObjectList
-		arg3 []client.ListOption
-	}{arg1, arg2, arg3})
+	fake.listArgsForCall = append(fake.listArgsForCall, FakeCtrlClientListArgs{arg1, arg2, arg3Copy})
 	stub := fake.ListStub
 	fakeReturns := fake.listReturns
-	fake.recordInvocation("List", []interface{}{arg1, arg2, arg3})
+	fake.recordInvocation("List", []interface{}{arg1, arg2, arg3Copy})
 	fake.listMutex.Unlock()
 	if stub != nil {
 		return stub(arg1, arg2, arg3...)
@@ -426,7 +481,15 @@ func (fake *FakeCtrlClient) ListArgsForCall(i int) (context.Context, client.Obje
 	fake.listMutex.RLock()
 	defer fake.listMutex.RUnlock()
 	argsForCall := fake.listArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakeCtrlClient) ListArgs() []FakeCtrlClientListArgs {
+	fake.listMutex.RLock()
+	defer fake.listMutex.RUnlock()
+	args := make([]FakeCtrlClientListArgs, len(fake.listArgsForCall))
+	copy(args, fake.listArgsForCall)
+	return args
 }
 
 func (fake *FakeCtrlClient) ListReturns(result1 error) {
@@ -453,17 +516,17 @@ func (fake *FakeCtrlClient) ListReturnsOnCall(i int, result1 error) {
 }
 
 func (fake *FakeCtrlClient) Patch(arg1 context.Context, arg2 client.Object, arg3 client.Patch, arg4 ...client.PatchOption) error {
+	var arg4Copy []client.PatchOption
+	if arg4 != nil {
+		arg4Copy = make([]client.PatchOption, len(arg4))
+		copy(arg4Copy, arg4)
+	}
 	fake.patchMutex.Lock()
 	ret, specificReturn := fake.patchReturnsOnCall[len(fake.patchArgsForCall)]
-	fake.patchArgsForCall = append(fake.patchArgsForCall, struct {
-		arg1 context.Context
-		arg2 client.Object
-		arg3 client.Patch
-		arg4 []client.PatchOption
-	}{arg1, arg2, arg3, arg4})
+	fake.patchArgsForCall = append(fake.patchArgsForCall, FakeCtrlClientPatchArgs{arg1, arg2, arg3, arg4Copy})
 	stub := fake.PatchStub
 	fakeReturns := fake.patchReturns
-	fake.recordInvocation("Patch", []interface{}{arg1, arg2, arg3, arg4})
+	fake.recordInvocation("Patch", []interface{}{arg1, arg2, arg3, arg4Copy})
 	fake.patchMutex.Unlock()
 	if stub != nil {
 		return stub(arg1, arg2, arg3, arg4...)
@@ -490,7 +553,15 @@ func (fake *FakeCtrlClient) PatchArgsForCall(i int) (context.Context, client.Obj
 	fake.patchMutex.RLock()
 	defer fake.patchMutex.RUnlock()
 	argsForCall := fake.patchArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3, argsForCall.arg4
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3, argsForCall.Arg4
+}
+
+func (fake *FakeCtrlClient) PatchArgs() []FakeCtrlClientPatchArgs {
+	fake.patchMutex.RLock()
+	defer fake.patchMutex.RUnlock()
+	args := make([]FakeCtrlClientPatchArgs, len(fake.patchArgsForCall))
+	copy(args, fake.patchArgsForCall)
+	return args
 }
 
 func (fake *FakeCtrlClient) PatchReturns(result1 error) {
@@ -517,16 +588,17 @@ func (fake *FakeCtrlClient) PatchReturnsOnCall(i int, result1 error) {
 }
 
 func (fake *FakeCtrlClient) StatusUpdate(arg1 context.Context, arg2 client.Object, arg3 ...client.SubResourceUpdateOption) error {
+	var arg3Copy []client.SubResourceUpdateOption
+	if arg3 != nil {
+		arg3Copy = make([]client.SubResourceUpdateOption, len(arg3))
+		copy(arg3Copy, arg3)
+	}
 	fake.statusUpdateMutex.Lock()
 	ret, specificReturn := fake.statusUpdateReturnsOnCall[len(fake.statusUpdateArgsForCall)]
-	fake.statusUpdateArgsForCall = append(fake.statusUpdateArgsForCall, struct {
-		arg1 context.Context
-		arg2 client.Object
-		arg3 []client.SubResourceUpdateOption
-	}{arg1, arg2, arg3})
+	fake.statusUpdateArgsForCall = append(fake.statusUpdateArgsForCall, FakeCtrlClientStatusUpdateArgs{arg1, arg2, arg3Copy})
 	stub := fake.StatusUpdateStub
 	fakeReturns := fake.statusUpdateReturns
-	fake.recordInvocation("StatusUpdate", []interface{}{arg1, arg2, arg3})
+	fake.recordInvocation("StatusUpdate", []interface{}{arg1, arg2, arg3Copy})
 	fake.statusUpdateMutex.Unlock()
 	if stub != nil {
 		return stub(arg1, arg2, arg3...)
@@ -553,7 +625,15 @@ func (fake *FakeCtrlClient) StatusUpdateArgsForCall(i int) (context.Context, cli
 	fake.statusUpdateMutex.RLock()
 	defer fake.statusUpdateMutex.RUnlock()
 	argsForCall := fake.statusUpdateArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakeCtrlClient) StatusUpdateArgs() []FakeCtrlClientStatusUpdateArgs {
+	fake.statusUpdateMutex.RLock()
+	defer fake.statusUpdateMutex.RUnlock()
+	args := make([]FakeCtrlClientStatusUpdateArgs, len(fake.statusUpdateArgsForCall))
+	copy(args, fake.statusUpdateArgsForCall)
+	return args
 }
 
 func (fake *FakeCtrlClient) StatusUpdateReturns(result1 error) {
@@ -580,16 +660,17 @@ func (fake *FakeCtrlClient) StatusUpdateReturnsOnCall(i int, result1 error) {
 }
 
 func (fake *FakeCtrlClient) Update(arg1 context.Context, arg2 client.Object, arg3 ...client.UpdateOption) error {
+	var arg3Copy []client.UpdateOption
+	if arg3 != nil {
+		arg3Copy = make([]client.UpdateOption, len(arg3))
+		copy(arg3Copy, arg3)
+	}
 	fake.updateMutex.Lock()
 	ret, specificReturn := fake.updateReturnsOnCall[len(fake.updateArgsForCall)]
-	fake.updateArgsForCall = append(fake.updateArgsForCall, struct {
-		arg1 context.Context
-		arg2 client.Object
-		arg3 []client.UpdateOption
-	}{arg1, arg2, arg3})
+	fake.updateArgsForCall = append(fake.updateArgsForCall, FakeCtrlClientUpdateArgs{arg1, arg2, arg3Copy})
 	stub := fake.UpdateStub
 	fakeReturns := fake.updateReturns
-	fake.recordInvocation("Update", []interface{}{arg1, arg2, arg3})
+	fake.recordInvocation("Update", []interface{}{arg1, arg2, arg3Copy})
 	fake.updateMutex.Unlock()
 	if stub != nil {
 		return stub(arg1, arg2, arg3...)
@@ -616,7 +697,15 @@ func (fake *FakeCtrlClient) UpdateArgsForCall(i int) (context.Context, client.Ob
 	fake.updateMutex.RLock()
 	defer fake.updateMutex.RUnlock()
 	argsForCall := fake.updateArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakeCtrlClient) UpdateArgs() []FakeCtrlClientUpdateArgs {
+	fake.updateMutex.RLock()
+	defer fake.updateMutex.RUnlock()
+	args := make([]FakeCtrlClientUpdateArgs, len(fake.updateArgsForCall))
+	copy(args, fake.updateArgsForCall)
+	return args
 }
 
 func (fake *FakeCtrlClient) UpdateReturns(result1 error) {
@@ -643,16 +732,17 @@ func (fake *FakeCtrlClient) UpdateReturnsOnCall(i int, result1 error) {
 }
 
 func (fake *FakeCtrlClient) UpdateWithRetry(arg1 context.Context, arg2 client.Object, arg3 ...client.UpdateOption) error {
+	var arg3Copy []client.UpdateOption
+	if arg3 != nil {
+		arg3Copy = make([]client.UpdateOption, len(arg3))
+		copy(arg3Copy, arg3)
+	}
 	fake.updateWithRetryMutex.Lock()
 	ret, specificReturn := fake.updateWithRetryReturnsOnCall[len(fake.updateWithRetryArgsForCall)]
-	fake.updateWithRetryArgsForCall = append(fake.updateWithRetryArgsForCall, struct {
-		arg1 context.Context
-		arg2 client.Object
-		arg3 []client.UpdateOption
-	}{arg1, arg2, arg3})
+	fake.updateWithRetryArgsForCall = append(fake.updateWithRetryArgsForCall, FakeCtrlClientUpdateWithRetryArgs{arg1, arg2, arg3Copy})
 	stub := fake.UpdateWithRetryStub
 	fakeReturns := fake.updateWithRetryReturns
-	fake.recordInvocation("UpdateWithRetry", []interface{}{arg1, arg2, arg3})
+	fake.recordInvocation("UpdateWithRetry", []interface{}{arg1, arg2, arg3Copy})
 	fake.updateWithRetryMutex.Unlock()
 	if stub != nil {
 		return stub(arg1, arg2, arg3...)
@@ -679,7 +769,15 @@ func (fake *FakeCtrlClient) UpdateWithRetryArgsForCall(i int) (context.Context, 
 	fake.updateWithRetryMutex.RLock()
 	defer fake.updateWithRetryMutex.RUnlock()
 	argsForCall := fake.updateWithRetryArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakeCtrlClient) UpdateWithRetryArgs() []FakeCtrlClientUpdateWithRetryArgs {
+	fake.updateWithRetryMutex.RLock()
+	defer fake.updateWithRetryMutex.RUnlock()
+	args := make([]FakeCtrlClientUpdateWithRetryArgs, len(fake.updateWithRetryArgsForCall))
+	copy(args, fake.updateWithRetryArgsForCall)
+	return args
 }
 
 func (fake *FakeCtrlClient) UpdateWithRetryReturns(result1 error) {
@@ -715,9 +813,18 @@ func (fake *FakeCtrlClient) Invocations() map[string][][]interface{} {
 	return copiedInvocations
 }
 
+func (fake *FakeCtrlClient) CallOrder() []string {
+	fake.invocationsMutex.RLock()
+	defer fake.invocationsMutex.RUnlock()
+	order := make([]string, len(fake.callOrder))
+	copy(order, fake.callOrder)
+	return order
+}
+
 func (fake *FakeCtrlClient) recordInvocation(key string, args []interface{}) {
 	fake.invocationsMutex.Lock()
 	defer fake.invocationsMutex.Unlock()
+	fake.callOrder = append(fake.callOrder, key)
 	if fake.invocations == nil {
 		fake.invocations = map[string][][]interface{}{}
 	}

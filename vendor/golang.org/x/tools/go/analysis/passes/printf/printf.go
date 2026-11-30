@@ -426,6 +426,13 @@ func propagate(pass *analysis.Pass, w *wrapper, call *ast.CallExpr, kind Kind, r
 		return
 	}
 
+	// A wrapper that forwards to both Printf and Errorf is
+	// Errorf-like, regardless of the order of the calls.
+	// (Errorf-like functions additionally accept the %w verb.)
+	if kind == KindPrintf && res.funcs[w.obj] == KindErrorf {
+		kind = KindErrorf
+	}
+
 	// If the candidate's print{,f} status becomes known,
 	// propagate it back to all its so-far known callers.
 	if res.funcs[w.obj] != kind {
@@ -850,7 +857,7 @@ var printVerbs = []printVerb{
 	{'%', noFlag, 0},
 	{'b', sharpNumFlag, argInt | argFloat | argComplex | argPointer},
 	{'c', "-", argRune | argInt},
-	{'d', numFlag, argInt | argPointer},
+	{'d', numFlag, argInt | argPointer}, // note: when analyzing go1.27+ code, argPointer is disallowed
 	{'e', sharpNumFlag, argFloat | argComplex},
 	{'E', sharpNumFlag, argFloat | argComplex},
 	{'f', sharpNumFlag, argFloat | argComplex},
@@ -891,6 +898,13 @@ func okPrintfArg(pass *analysis.Pass, fileVersion string, call *ast.CallExpr, rn
 		fileVersion != "" && // fail open
 		versions.AtLeast(fileVersion, versions.Go1_26) {
 		v.typ = argRune | argByte | argString
+	}
+
+	// When analyzing go1.27 code, %d does not work on pointers (#62595).
+	if verb == 'd' &&
+		fileVersion != "" && // fail open
+		versions.AtLeast(fileVersion, versions.Go1_27) {
+		v.typ = argInt
 	}
 
 	// Could verb's arg implement fmt.Formatter?
