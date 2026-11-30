@@ -95,7 +95,7 @@ GOBIN := $(shell go env GOBIN)
 endif
 
 # Tool versions
-YQ_VERSION := v4.52.4
+YQ_VERSION := v4.54.3
 
 # Tool binary paths (all built from vendor for consistency and performance)
 CONTROLLER_GEN := $(BIN_DIR)/controller-gen
@@ -157,6 +157,10 @@ BUNDLE_GEN_FLAGS ?= -q --overwrite=false --version $(BUNDLE_VERSION) $(BUNDLE_ME
 ifeq ($(USE_IMAGE_DIGESTS), true)
 	BUNDLE_GEN_FLAGS += --use-image-digests
 endif
+
+# BUNDLE_CSV is the generated CSV; BUNDLE_CSV_CREATED_AT is the createdAt value pinned in the base CSV.
+BUNDLE_CSV := bundle/manifests/cert-manager-operator.clusterserviceversion.yaml
+BUNDLE_CSV_CREATED_AT = $(shell awk '/^    createdAt:/ {print $$2; exit}' config/manifests/bases/cert-manager-operator.clusterserviceversion.yaml)
 
 # ============================================================================
 # Container Configuration
@@ -404,6 +408,8 @@ bundle: $(OPERATOR_SDK) $(KUSTOMIZE) manifests ## Generate bundle manifests and 
 	$(OPERATOR_SDK) generate kustomize manifests -q
 	cd config/manager && $(KUSTOMIZE) edit set image controller=$(IMG)
 	$(KUSTOMIZE) build config/manifests | $(OPERATOR_SDK) generate bundle $(BUNDLE_GEN_FLAGS)
+	@# operator-sdk stamps createdAt with the current time; keep the base CSV value so `make bundle` is reproducible.
+	sed -i.bak 's|^\(    createdAt:\).*|\1 $(BUNDLE_CSV_CREATED_AT)|' $(BUNDLE_CSV) && rm -f $(BUNDLE_CSV).bak
 	$(OPERATOR_SDK) bundle validate ./bundle
 
 .PHONY: bundle-build
