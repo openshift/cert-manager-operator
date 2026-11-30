@@ -170,6 +170,10 @@ linters:
         - "cache.New"
         - ".Set("
         - ".Start("
+        # k8s aggregate error helpers: the aggregate is the intended return value,
+        # and each wrapped field error already carries its path.
+        - ".ToAggregate("
+        - ".NewAggregate("
       ignore-sig-regexps:
         # Ignore all functions from our own operator package
         - "github\\.com/openshift/cert-manager-operator/.*"

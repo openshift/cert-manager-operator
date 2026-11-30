@@ -94,34 +94,11 @@ func (c *processor) process(n ast.Node) (*Result, error) {
 				return &Result{}, nil
 			}
 
-			for _, arg := range x.Args {
-				a, ok := arg.(*ast.SelectorExpr)
-				if !ok {
-					continue
-				}
-
-				if !isProtoMessage(c.info, a.X) {
-					continue
-				}
-
-				// If the argument is not a pointer,
-				// then we should not skip the check for using the getter.
-				_, isPtrArg := c.info.TypeOf(a).Underlying().(*types.Pointer)
-				if !isPtrArg {
-					continue
-				}
-
-				// If the getter also have a pointer,
-				// then we should not skip the check for using the getter.
-				getterHasPointer, _ := getterResultHasPointer(c.info, a.X, a.Sel.Name)
-				if getterHasPointer {
-					continue
-				}
-
-				c.filter.AddPos(a.Sel.Pos())
-			}
+			c.filterOptionalProtoSelectorExpr(x.Args)
 
 		case *ast.SelectorExpr:
+			c.filterOptionalProtoSelectorExpr(x.Args)
+
 			if !isProtoMessage(c.info, fun.X) {
 				return &Result{}, nil
 			}
@@ -201,6 +178,31 @@ func (c *processor) process(n ast.Node) (*Result, error) {
 
 		c.filter.AddPos(x.X.Pos())
 
+	case *ast.DeclStmt:
+		decl, ok := x.Decl.(*ast.GenDecl)
+		if !ok {
+			return &Result{}, nil
+		}
+
+		for _, spec := range decl.Specs {
+			vSpec, ok := spec.(*ast.ValueSpec)
+			if !ok {
+				continue
+			}
+
+			_, ok = vSpec.Type.(*ast.StarExpr)
+			if !ok {
+				continue
+			}
+
+			for _, ve := range vSpec.Values {
+				c.filter.AddPos(ve.Pos())
+			}
+		}
+
+	case *ast.ReturnStmt:
+		c.filterOptionalProtoSelectorExpr(x.Results)
+
 	default:
 		return nil, fmt.Errorf("not implemented for type: %s (%s)", reflect.TypeOf(x), formatNode(n))
 	}
@@ -213,6 +215,25 @@ func (c *processor) process(n ast.Node) (*Result, error) {
 		From: c.from.String(),
 		To:   c.to.String(),
 	}, nil
+}
+
+func (c *processor) filterOptionalProtoSelectorExpr(args []ast.Expr) {
+	for _, arg := range args {
+		a, ok := arg.(*ast.SelectorExpr)
+		if !ok {
+			continue
+		}
+
+		if !isProtoMessage(c.info, a.X) {
+			continue
+		}
+
+		if !isOptionalProto(c.info, a) {
+			continue
+		}
+
+		c.filter.AddPos(a.Sel.Pos())
+	}
 }
 
 func (c *processor) processInner(expr ast.Expr) {
@@ -236,11 +257,12 @@ func (c *processor) processInner(expr ast.Expr) {
 		c.processInner(x.X)
 		c.write(".")
 
-		// Skip if the field is filtered.
-		isFiltered := c.filter.IsFiltered(x.Sel.Pos())
-
 		// If getter exists, use it.
-		if methodIsExists(c.info, x.X, "Get"+x.Sel.Name) && !isFiltered {
+		if methodIsExists(c.info, x.X, "Get"+x.Sel.Name) &&
+			// Skip if the field is filtered.
+			!c.filter.IsFiltered(x.Sel.Pos()) &&
+			// Check if the field is a proto-message.
+			isProtoMessage(c.info, x.X) {
 			c.writeFrom(x.Sel.Name)
 			c.writeTo("Get" + x.Sel.Name + "()")
 			return
@@ -340,6 +362,20 @@ func isProtoMessage(info *types.Info, expr ast.Expr) bool {
 	return false
 }
 
+func isOptionalProto(info *types.Info, a *ast.SelectorExpr) bool {
+	_, isPtrArg := info.TypeOf(a).Underlying().(*types.Pointer)
+	if !isPtrArg {
+		return false
+	}
+
+	getterHasPointer, _ := getterResultHasPointer(info, a.X, a.Sel.Name)
+	if getterHasPointer {
+		return false
+	}
+
+	return true
+}
+
 func typesNamed(info *types.Info, x ast.Expr) (*types.Named, bool) {
 	if info == nil {
 		return nil, false
@@ -355,7 +391,10 @@ func typesNamed(info *types.Info, x ast.Expr) (*types.Named, bool) {
 		t = ptr.Elem()
 	}
 
-	named, ok := t.(*types.Named)
+	// A type declared as an alias of a message, as in `type Message = pb.Message`, is a
+	// types.Alias rather than the types.Named it aliases, so the message it stands for is reached
+	// through it.
+	named, ok := types.Unalias(t).(*types.Named)
 	if !ok {
 		return nil, false
 	}

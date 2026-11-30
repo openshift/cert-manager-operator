@@ -78,12 +78,8 @@ func (m *argMatcher) match(typ types.Type, topLevel bool) bool {
 			return true
 		}
 		m.seen[typ] = true
-		terms, err := typeparams.StructuralTerms(typ)
-		if err != nil {
-			return true // invalid type (possibly an empty type set)
-		}
-
-		if len(terms) == 0 {
+		ts := typeparams.TypeSetOf(typ)
+		if ts.Unrestricted() {
 			// No restrictions on the underlying of typ. Type parameters implementing
 			// error, fmt.Formatter, or fmt.Stringer were handled above, and %v and
 			// %T was handled in matchType. We're about to check restrictions the
@@ -103,7 +99,7 @@ func (m *argMatcher) match(typ types.Type, topLevel bool) bool {
 		// parameters.
 		reportReason := len(m.seen) == 1
 
-		for _, term := range terms {
+		for term := range ts.Terms() {
 			if !m.match(term.Type(), topLevel) {
 				if reportReason {
 					if term.Tilde() {
@@ -190,6 +186,9 @@ func (m *argMatcher) match(typ types.Type, topLevel bool) bool {
 		case *types.Map: // see below
 		default:
 			// Check whether the rest can print pointers.
+			if m.t&argPointer == 0 && m.t&argInt != 0 {
+				m.reason = "use %p for a pointer"
+			}
 			return m.t&argPointer != 0
 		}
 		// If it's a top-level pointer to a struct, array, slice, type param, or
@@ -262,7 +261,10 @@ func (m *argMatcher) match(typ types.Type, topLevel bool) bool {
 			return m.t&argString != 0
 
 		case types.UnsafePointer:
-			return m.t&(argPointer|argInt) != 0
+			if m.t&argPointer == 0 && m.t&argInt != 0 {
+				m.reason = "use %p for a pointer"
+			}
+			return m.t&argPointer != 0
 
 		case types.UntypedNil:
 			return false

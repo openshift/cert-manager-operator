@@ -902,7 +902,7 @@ func (i *interpreter) manifestString(buf *bytes.Buffer, v value) error {
 	}
 }
 
-func (i *interpreter) manifestAndSerializeMulti(v value, stringOutputMode bool) (r map[string]string, err error) {
+func (i *interpreter) manifestAndSerializeMulti(v value, stringOutputMode bool, outputNewline bool) (r map[string]string, err error) {
 	r = make(map[string]string)
 	json, err := i.manifestJSON(v)
 	if err != nil {
@@ -911,21 +911,23 @@ func (i *interpreter) manifestAndSerializeMulti(v value, stringOutputMode bool) 
 	switch json := json.(type) {
 	case map[string]interface{}:
 		for filename, fileJSON := range json {
+			var buf bytes.Buffer
 			if stringOutputMode {
 				switch val := fileJSON.(type) {
 				case string:
-					r[filename] = val
+					buf.WriteString(val)
 				default:
 					msg := fmt.Sprintf("multi mode: top-level object's key %s has a value of type %T, "+
 						"should be a string", filename, val)
 					return r, makeRuntimeError(msg, i.getCurrentStackTrace())
 				}
 			} else {
-				var buf bytes.Buffer
 				serializeJSON(fileJSON, true, "", &buf)
-				buf.WriteString("\n")
-				r[filename] = buf.String()
 			}
+			if outputNewline {
+				buf.WriteString("\n")
+			}
+			r[filename] = buf.String()
 		}
 	default:
 		msg := fmt.Sprintf("multi mode: top-level object was a %s, "+
@@ -1350,15 +1352,7 @@ func evaluateAux(i *interpreter, node ast.Node, tla vmExtMap) (value, error) {
 	return result, nil
 }
 
-// TODO(sbarzowski) this function takes far too many arguments - build interpreter in vm instead
-func evaluate(node ast.Node, ext vmExtMap, tla vmExtMap, nativeFuncs map[string]*NativeFunction,
-	maxStack int, ic *importCache, traceOut io.Writer, stringOutputMode bool, evalHook EvalHook) (string, error) {
-
-	i, err := buildInterpreter(ext, nativeFuncs, maxStack, ic, traceOut, evalHook)
-	if err != nil {
-		return "", err
-	}
-
+func evaluate(i *interpreter, node ast.Node, tla vmExtMap, stringOutputMode bool, outputNewline bool) (string, error) {
 	result, err := evaluateAux(i, node, tla)
 	if err != nil {
 		return "", err
@@ -1375,39 +1369,25 @@ func evaluate(node ast.Node, ext vmExtMap, tla vmExtMap, nativeFuncs map[string]
 	if err != nil {
 		return "", err
 	}
-	buf.WriteString("\n")
+	if outputNewline {
+		buf.WriteString("\n")
+	}
 	return buf.String(), nil
 }
 
-// TODO(sbarzowski) this function takes far too many arguments - build interpreter in vm instead
-func evaluateMulti(node ast.Node, ext vmExtMap, tla vmExtMap, nativeFuncs map[string]*NativeFunction,
-	maxStack int, ic *importCache, traceOut io.Writer, stringOutputMode bool, evalHook EvalHook) (map[string]string, error) {
-
-	i, err := buildInterpreter(ext, nativeFuncs, maxStack, ic, traceOut, evalHook)
-	if err != nil {
-		return nil, err
-	}
-
+func evaluateMulti(i *interpreter, node ast.Node, tla vmExtMap, stringOutputMode bool, outputNewline bool) (map[string]string, error) {
 	result, err := evaluateAux(i, node, tla)
 	if err != nil {
 		return nil, err
 	}
 
 	i.stack.setCurrentTrace(manifestationTrace())
-	manifested, err := i.manifestAndSerializeMulti(result, stringOutputMode)
+	manifested, err := i.manifestAndSerializeMulti(result, stringOutputMode, outputNewline)
 	i.stack.clearCurrentTrace()
 	return manifested, err
 }
 
-// TODO(sbarzowski) this function takes far too many arguments - build interpreter in vm instead
-func evaluateStream(node ast.Node, ext vmExtMap, tla vmExtMap, nativeFuncs map[string]*NativeFunction,
-	maxStack int, ic *importCache, traceOut io.Writer, evalHook EvalHook) ([]string, error) {
-
-	i, err := buildInterpreter(ext, nativeFuncs, maxStack, ic, traceOut, evalHook)
-	if err != nil {
-		return nil, err
-	}
-
+func evaluateStream(i *interpreter, node ast.Node, tla vmExtMap) ([]string, error) {
 	result, err := evaluateAux(i, node, tla)
 	if err != nil {
 		return nil, err
