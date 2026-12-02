@@ -3,4 +3,4 @@ packageName: cert-manager-operator
 channels:
 - name: stable-v1.20
   currentCSV: cert-manager-operator.v1.20.2
-defaultChannel: stable-v1.20
+defaultChannel: stable-v1
