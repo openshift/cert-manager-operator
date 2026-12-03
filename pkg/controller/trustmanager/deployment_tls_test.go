@@ -28,6 +28,7 @@ func TestApplyTrustManagerWebhookTLSArgs(t *testing.T) {
 		wantAbsent         []string
 		wantMinVer         string
 		wantCipherContains string
+		wantCurve          string
 	}{
 		{
 			name: "intermediate sets min version and ciphers",
@@ -86,6 +87,18 @@ func TestApplyTrustManagerWebhookTLSArgs(t *testing.T) {
 			wantMinVer: "VersionTLS13",
 		},
 		{
+			name: "custom tls12 with groups sets ciphers and curve preferences",
+			spec: &configv1.TLSProfileSpec{
+				Ciphers:       []string{"ECDHE-RSA-AES128-GCM-SHA256"},
+				MinTLSVersion: configv1.VersionTLS12,
+				Groups:        []configv1.TLSGroup{configv1.TLSGroupSecP256r1MLKEM768, configv1.TLSGroupSecP256r1},
+			},
+			wantKeys:           []string{"--tls-min-version", "--tls-cipher-suites", "--tls-curve-preferences"},
+			wantMinVer:         "VersionTLS12",
+			wantCipherContains: "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+			wantCurve:          "4587,23",
+		},
+		{
 			name: "nil spec is no-op",
 			spec: nil,
 		},
@@ -135,6 +148,9 @@ func TestApplyTrustManagerWebhookTLSArgs(t *testing.T) {
 			}
 			if tt.wantCipherContains != "" && !strings.Contains(argMap["--tls-cipher-suites"], tt.wantCipherContains) {
 				t.Fatalf("expected cipher %q in %q", tt.wantCipherContains, argMap["--tls-cipher-suites"])
+			}
+			if tt.wantCurve != "" && argMap["--tls-curve-preferences"] != tt.wantCurve {
+				t.Fatalf("got curve preferences %q want %q", argMap["--tls-curve-preferences"], tt.wantCurve)
 			}
 			if tt.spec == nil {
 				if argMap["--tls-cipher-suites"] != "STALE" {
@@ -588,4 +604,94 @@ func containerArgMap(dep *appsv1.Deployment) map[string]string {
 		}
 	}
 	return argMap
+}
+
+func TestApplyTrustManagerWebhookTLSArgsCurvePreferences(t *testing.T) {
+	newDeployment := func(args ...string) *appsv1.Deployment {
+		return &appsv1.Deployment{Spec: appsv1.DeploymentSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: trustManagerContainerName, Args: args}},
+		}}}}
+	}
+	key := tlsprofile.TrustManagerCurveArgKey
+
+	d := newDeployment("--webhook-port=6443")
+	if err := applyTrustManagerWebhookTLSArgs(d, &configv1.TLSProfileSpec{
+		MinTLSVersion: configv1.VersionTLS13,
+		Groups:        []configv1.TLSGroup{configv1.TLSGroupSecP384r1MLKEM1024},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := containerArgMap(d)[key]; got != "4589" {
+		t.Errorf("%s = %q, want 4589", key, got)
+	}
+
+	// Removing groups from the profile must remove the stale flag.
+	if err := applyTrustManagerWebhookTLSArgs(d, &configv1.TLSProfileSpec{MinTLSVersion: configv1.VersionTLS13}); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := containerArgMap(d)[key]; ok {
+		t.Errorf("%s after clearing groups = %q, want absent", key, got)
+	}
+
+	// Non-honored adherence strips the flag too.
+	d = newDeployment(key+"=4589", "--webhook-port=6443")
+	stripTrustManagerProfileTLSArgs(d)
+	if got, ok := containerArgMap(d)[key]; ok {
+		t.Errorf("%s after strip = %q, want absent", key, got)
+	}
+}
+
+func TestApplyClusterTLSProfile_curvePreferences(t *testing.T) {
+	custom := &configv1.TLSSecurityProfile{
+		Type: configv1.TLSProfileCustomType,
+		Custom: &configv1.CustomTLSProfile{TLSProfileSpec: configv1.TLSProfileSpec{
+			MinTLSVersion: configv1.VersionTLS13,
+			Groups:        []configv1.TLSGroup{configv1.TLSGroupSecP384r1MLKEM1024},
+		}},
+	}
+	tests := []struct {
+		name      string
+		profile   *configv1.TLSSecurityProfile
+		adherence configv1.TLSAdherencePolicy
+		wantCurve string
+	}{
+		{
+			name:      "StrictAllComponents Custom groups sets curve preferences",
+			profile:   custom,
+			adherence: configv1.TLSAdherencePolicyStrictAllComponents,
+			wantCurve: "4589",
+		},
+		{
+			name:      "StrictAllComponents Intermediate keeps Go defaults",
+			profile:   &configv1.TLSSecurityProfile{Type: configv1.TLSProfileIntermediateType},
+			adherence: configv1.TLSAdherencePolicyStrictAllComponents,
+		},
+		{
+			name:      "LegacyAdheringComponentsOnly ignores Custom groups",
+			profile:   custom,
+			adherence: configv1.TLSAdherencePolicyLegacyAdheringComponentsOnly,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv(trustManagerImageNameEnvVarName, testImage)
+			r := testReconciler(t)
+			r.CtrlClient = fakeCtrlClientWithAPIServer(&configv1.APIServer{
+				ObjectMeta: metav1.ObjectMeta{Name: tlsprofile.APIServerClusterName},
+				Spec:       configv1.APIServerSpec{TLSAdherence: tt.adherence, TLSSecurityProfile: tt.profile},
+			})
+			tm := testTrustManager().Build()
+			dep, err := r.getDeploymentObject(tm, getResourceLabels(tm), getResourceAnnotations(tm), "")
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			got, ok := containerArgMap(dep)[tlsprofile.TrustManagerCurveArgKey]
+			switch {
+			case tt.wantCurve == "" && ok:
+				t.Errorf("curve preferences must be absent, got %q", got)
+			case tt.wantCurve != "" && got != tt.wantCurve:
+				t.Errorf("curve preferences = %q (present=%v), want %q", got, ok, tt.wantCurve)
+			}
+		})
+	}
 }

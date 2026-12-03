@@ -3,6 +3,7 @@ package tlsprofile
 import (
 	"crypto/tls"
 	"crypto/x509"
+	"slices"
 	"strings"
 	"testing"
 
@@ -62,6 +63,27 @@ func TestClientTLSConfig(t *testing.T) {
 				}
 				if cfg.CurvePreferences != nil {
 					t.Fatalf("expected nil CurvePreferences so Go defaults apply, got %#v", cfg.CurvePreferences)
+				}
+			},
+		},
+		{
+			name: "custom TLS 1.2 profile with groups sets curve preferences and cipher suites",
+			spec: func(t *testing.T) *configv1.TLSProfileSpec {
+				t.Helper()
+				return &configv1.TLSProfileSpec{
+					Ciphers:       []string{"ECDHE-ECDSA-AES128-GCM-SHA256"},
+					MinTLSVersion: configv1.VersionTLS12,
+					Groups:        []configv1.TLSGroup{configv1.TLSGroupSecP384r1MLKEM1024, configv1.TLSGroupSecP384r1},
+				}
+			},
+			check: func(t *testing.T, cfg *tls.Config) {
+				t.Helper()
+				want := []tls.CurveID{tls.SecP384r1MLKEM1024, tls.CurveP384}
+				if !slices.Equal(cfg.CurvePreferences, want) {
+					t.Fatalf("CurvePreferences: got %v want %v", cfg.CurvePreferences, want)
+				}
+				if len(cfg.CipherSuites) != 1 {
+					t.Fatalf("expected 1 cipher suite, got %#v", cfg.CipherSuites)
 				}
 			},
 		},
