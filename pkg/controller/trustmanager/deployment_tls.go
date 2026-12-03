@@ -65,7 +65,10 @@ func applyTrustManagerWebhookTLSArgs(deployment *appsv1.Deployment, spec *config
 		if deployment.Spec.Template.Spec.Containers[i].Name != trustManagerContainerName {
 			continue
 		}
-		sourceArgs := deployment.Spec.Template.Spec.Containers[i].Args
+		// Drop any earlier curve flag so removing groups from the profile
+		// restores Go's default groups.
+		sourceArgs := common.StripArgsByKeys(deployment.Spec.Template.Spec.Containers[i].Args,
+			common.ArgKeysSet([]string{tlsprofile.TrustManagerCurveArgKey}))
 		if spec != nil && spec.MinTLSVersion == configv1.VersionTLS13 {
 			sourceArgs = common.StripArgsByKeys(sourceArgs, common.ArgKeysSet(tlsprofile.TrustManagerCipherSuiteArgKeys))
 		}

@@ -3,16 +3,32 @@
 package tlsprofile
 
 import (
+	"crypto/fips140"
+	"crypto/tls"
 	"fmt"
+	"slices"
+	"strconv"
 	"strings"
 
 	configv1 "github.com/openshift/api/config/v1"
 	libgocrypto "github.com/openshift/library-go/pkg/crypto"
+	"k8s.io/klog/v2"
 )
 
+// fipsEnabled reports whether the process runs in FIPS 140 mode. It is a
+// variable so tests can exercise the FIPS group filtering.
+var fipsEnabled = fips140.Enabled
+
+// cloneBuiltinProfileSpec returns a copy of a built-in profile with Groups
+// cleared. The built-in group lists (X25519MLKEM768, X25519, P-256, P-384) are
+// a subset of Go's default key exchange groups. Applying them as an allow-list
+// would drop SecP256r1MLKEM768 and SecP384r1MLKEM1024, the FIPS-approvable
+// hybrid post-quantum groups, so operands keep Go's defaults instead. Only an
+// explicit Custom profile restricts groups.
 func cloneBuiltinProfileSpec(profileType configv1.TLSProfileType) *configv1.TLSProfileSpec {
 	spec := *configv1.TLSProfiles[profileType]
 	spec.Ciphers = append([]string(nil), spec.Ciphers...)
+	spec.Groups = nil
 	return &spec
 }
 
@@ -41,6 +57,50 @@ func EffectiveSpec(profile *configv1.TLSSecurityProfile) (*configv1.TLSProfileSp
 		return nil, fmt.Errorf("unrecognized TLSSecurityProfile.Type %q", profile.Type)
 	}
 }
+
+// CurvePreferences maps spec.Groups to Go tls.CurveID values in list order.
+// It returns nil when no groups are set, so callers leave Go's default groups
+// (including hybrid post-quantum ML-KEM groups) in place. Unrecognized groups
+// are dropped with a warning. When the process runs in FIPS 140 mode,
+// X25519MLKEM768 is dropped because it is not FIPS-approved; the NIST-curve
+// hybrids SecP256r1MLKEM768 and SecP384r1MLKEM1024 are kept. If filtering
+// leaves nothing, nil is returned so Go's defaults apply rather than an empty
+// list that would fail every handshake.
+func CurvePreferences(spec *configv1.TLSProfileSpec) []tls.CurveID {
+	if spec == nil || len(spec.Groups) == 0 {
+		return nil
+	}
+	curves, unrecognized := libgocrypto.TLSGroupsToCurveIDs(spec.Groups)
+	if len(unrecognized) > 0 {
+		klog.Warningf("ignoring unrecognized TLS groups in cluster TLS profile: %v", unrecognized)
+	}
+	if fipsEnabled() {
+		curves = slices.DeleteFunc(curves, func(c tls.CurveID) bool { return c == tls.X25519MLKEM768 })
+	}
+	if len(curves) == 0 {
+		klog.Warningf("cluster TLS profile groups %v leave no usable key exchange groups; using Go defaults", spec.Groups)
+		return nil
+	}
+	return curves
+}
+
+// curvePreferencesValue formats CurvePreferences as comma-separated numeric
+// CurveIDs, the format of the Kubernetes --tls-curve-preferences flag. It
+// returns "" when no groups are configured.
+func curvePreferencesValue(spec *configv1.TLSProfileSpec) string {
+	curves := CurvePreferences(spec)
+	ids := make([]string, 0, len(curves))
+	for _, c := range curves {
+		ids = append(ids, strconv.Itoa(int(c)))
+	}
+	return strings.Join(ids, ",")
+}
+
+// TrustManagerCurveArgKey is the trust-manager webhook key exchange group flag.
+const TrustManagerCurveArgKey = "--tls-curve-preferences"
+
+// IstioCSRCurveArgKey is the cert-manager-istio-csr serving key exchange group flag.
+const IstioCSRCurveArgKey = "--serving-tls-curve-preferences"
 
 // CertManagerCipherSuiteArgKeys are operand flags that must not be set when the
 // effective minimum TLS version is 1.3 (Go does not honor cipher configuration for TLS 1.3).
@@ -79,6 +139,7 @@ var TrustManagerCipherSuiteArgKeys = []string{
 var TrustManagerProfileTLSArgKeys = []string{
 	"--tls-min-version",
 	"--tls-cipher-suites",
+	TrustManagerCurveArgKey,
 }
 
 // CertManagerWebhookTLSArgs returns cert-manager-webhook flags for the main HTTPS
@@ -126,10 +187,10 @@ func CertManagerOperandMetricsTLSArgs(spec *configv1.TLSProfileSpec) []string {
 // cluster TLS security profile. Metrics remain plain HTTP upstream and are out
 // of scope.
 //
-// Curve preferences are not set. TLSProfileSpec has no groups field in the
-// vendored API, and an explicit list would drop Go's default MLKEM groups.
-// Leaving the flag unset matches cert-manager operands, which also rely on
-// Go's default CurvePreferences. Cipher-suite flags are omitted for TLS 1.3.
+// --tls-curve-preferences is set only when spec.Groups is non-empty (a Custom
+// profile); otherwise trust-manager keeps Go's default groups, which include
+// the hybrid post-quantum ML-KEM groups. Unlike cipher suites, curve
+// preferences also apply to TLS 1.3. Cipher-suite flags are omitted for TLS 1.3.
 func TrustManagerWebhookTLSArgs(spec *configv1.TLSProfileSpec) []string {
 	if spec == nil {
 		return []string{}
@@ -137,6 +198,9 @@ func TrustManagerWebhookTLSArgs(spec *configv1.TLSProfileSpec) []string {
 	args := []string{"--tls-min-version=" + string(spec.MinTLSVersion)}
 	if spec.MinTLSVersion != configv1.VersionTLS13 {
 		args = append(args, "--tls-cipher-suites="+joinIANACiphers(spec.Ciphers))
+	}
+	if curves := curvePreferencesValue(spec); curves != "" {
+		args = append(args, TrustManagerCurveArgKey+"="+curves)
 	}
 	return args
 }
@@ -185,9 +249,9 @@ func ApplyToHTTPServingInfo(serving *configv1.HTTPServingInfo, spec *configv1.TL
 // listener: --serving-tls-min-version and repeated --serving-tls-cipher-suites
 // (cert-manager-istio-csr v0.18.0+).
 //
-// TLS 1.3 omits cipher flags. Curve flags are omitted so the operand keeps Go's
-// default curve preferences, including hybrid post-quantum exchanges. spec.groups
-// is not mapped here.
+// TLS 1.3 omits cipher flags. --serving-tls-curve-preferences is set only when
+// spec.Groups is non-empty (a Custom profile); otherwise the operand keeps Go's
+// default groups, including hybrid post-quantum ML-KEM exchanges.
 //
 // cert-manager-istio-csr rejects a serving minimum below TLS 1.2 at startup.
 // VersionTLS10 and VersionTLS11, including the built-in Old profile and Custom
@@ -213,6 +277,9 @@ func IstioCSRServingTLSArgs(spec *configv1.TLSProfileSpec) ([]string, error) {
 		for _, cipher := range iana {
 			args = append(args, "--serving-tls-cipher-suites="+cipher)
 		}
+	}
+	if curves := curvePreferencesValue(spec); curves != "" {
+		args = append(args, IstioCSRCurveArgKey+"="+curves)
 	}
 	return args, nil
 }

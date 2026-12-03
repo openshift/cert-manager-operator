@@ -670,3 +670,34 @@ func TestWithClusterTLSProfileFromAPIServer_APIServerNotFound(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "failed to get apiserver.config.openshift.io/cluster")
 }
+
+// TestWithClusterTLSProfileFromAPIServer_GroupsNotApplied checks that Custom
+// profile groups add no curve flag to cert-manager operands: cert-manager has
+// no such flag upstream, so an unknown flag would crash the operand.
+func TestWithClusterTLSProfileFromAPIServer_GroupsNotApplied(t *testing.T) {
+	profile := &configv1.TLSSecurityProfile{
+		Type: configv1.TLSProfileCustomType,
+		Custom: &configv1.CustomTLSProfile{TLSProfileSpec: configv1.TLSProfileSpec{
+			MinTLSVersion: configv1.VersionTLS13,
+			Groups:        []configv1.TLSGroup{configv1.TLSGroupSecP384r1MLKEM1024},
+		}},
+	}
+	hook := WithClusterTLSProfileFromAPIServer(newFakeAPIServerInformer(
+		apiserverCluster(profile, configv1.TLSAdherencePolicyStrictAllComponents)))
+	for _, name := range []string{certmanagerWebhookDeployment, certmanagerControllerDeployment, certmanagerCAinjectorDeployment} {
+		t.Run(name, func(t *testing.T) {
+			deployment := &appsv1.Deployment{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "cert-manager"},
+				Spec: appsv1.DeploymentSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{Name: name, Args: []string{"--v=2"}}},
+				}}},
+			}
+			require.NoError(t, hook(&operatorv1.OperatorSpec{}, deployment))
+			args := deployment.Spec.Template.Spec.Containers[0].Args
+			require.Contains(t, args, "--metrics-tls-min-version=VersionTLS13")
+			for _, arg := range args {
+				require.NotContains(t, arg, "curve-preferences")
+			}
+		})
+	}
+}
