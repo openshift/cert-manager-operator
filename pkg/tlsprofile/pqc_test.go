@@ -86,6 +86,11 @@ func TestCurvePreferences(t *testing.T) {
 		},
 		{name: "only unrecognized falls back to defaults", groups: []configv1.TLSGroup{"bogus"}, want: nil},
 	}
+	// FIPS filtering is covered by TestCurvePreferencesFIPS; pin it off so
+	// these expectations hold when the test process runs in FIPS mode.
+	orig := fipsEnabled
+	fipsEnabled = func() bool { return false }
+	t.Cleanup(func() { fipsEnabled = orig })
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			spec, err := EffectiveSpec(customProfile(configv1.VersionTLS12, tt.groups...))
