@@ -321,6 +321,14 @@ rules:
   - get
   - update
 - apiGroups:
+  - operator.openshift.io
+  resourceNames:
+  - cluster
+  resources:
+  - machineconfigurations
+  verbs:
+  - get
+- apiGroups:
   - policy.cert-manager.io
   resources:
   - certificaterequestpolicies
