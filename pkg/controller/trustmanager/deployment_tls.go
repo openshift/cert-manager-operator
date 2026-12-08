@@ -24,7 +24,7 @@ func (r *Reconciler) applyClusterTLSProfile(deployment *appsv1.Deployment) error
 		r.ctx,
 		tlsprofile.NewClientReaderAPIServerFetch(r.CtrlClient),
 		"trust-manager",
-		tlsprofile.FetchErrorPropagateExceptNotFound,
+		tlsprofile.FetchErrorPropagateExceptAbsent,
 	)
 	if err != nil {
 		return err

@@ -9,12 +9,30 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	configv1 "github.com/openshift/api/config/v1"
 )
+
+func TestIsAPIServerAbsent(t *testing.T) {
+	if IsAPIServerAbsent(nil) {
+		t.Fatal("nil is not absence")
+	}
+	notFound := apierrors.NewNotFound(schema.GroupResource{Group: configv1.GroupName, Resource: "apiservers"}, APIServerClusterName)
+	if !IsAPIServerAbsent(notFound) {
+		t.Fatal("NotFound must be treated as absence")
+	}
+	noMatch := &meta.NoKindMatchError{GroupKind: schema.GroupKind{Group: configv1.GroupName, Kind: "APIServer"}}
+	if !IsAPIServerAbsent(noMatch) {
+		t.Fatal("NoMatch must be treated as absence")
+	}
+	if IsAPIServerAbsent(errors.New("connection refused")) {
+		t.Fatal("unrelated errors must propagate")
+	}
+}
 
 func TestResolveHonoredTLSProfile_fetchErrors(t *testing.T) {
 	notFound := apierrors.NewNotFound(schema.GroupResource{Group: configv1.GroupName, Resource: "apiservers"}, APIServerClusterName)
@@ -23,7 +41,7 @@ func TestResolveHonoredTLSProfile_fetchErrors(t *testing.T) {
 	t.Run("NotFound is soft skip", func(t *testing.T) {
 		spec, err := ResolveHonoredTLSProfile(context.Background(), func(context.Context) (*configv1.APIServer, error) {
 			return nil, notFound
-		}, "test", FetchErrorPropagateExceptNotFound)
+		}, "test", FetchErrorPropagateExceptAbsent)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -32,10 +50,23 @@ func TestResolveHonoredTLSProfile_fetchErrors(t *testing.T) {
 		}
 	})
 
+	t.Run("NoMatch is soft skip", func(t *testing.T) {
+		noMatch := &meta.NoKindMatchError{GroupKind: schema.GroupKind{Group: configv1.GroupName, Kind: "APIServer"}}
+		spec, err := ResolveHonoredTLSProfile(context.Background(), func(context.Context) (*configv1.APIServer, error) {
+			return nil, noMatch
+		}, "test", FetchErrorPropagateExceptAbsent)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if spec != nil {
+			t.Fatalf("expected nil spec on NoMatch, got %#v", spec)
+		}
+	})
+
 	t.Run("Forbidden propagates", func(t *testing.T) {
 		spec, err := ResolveHonoredTLSProfile(context.Background(), func(context.Context) (*configv1.APIServer, error) {
 			return nil, forbidden
-		}, "test", FetchErrorPropagateExceptNotFound)
+		}, "test", FetchErrorPropagateExceptAbsent)
 		if err == nil {
 			t.Fatal("expected error")
 		}
@@ -45,7 +76,7 @@ func TestResolveHonoredTLSProfile_fetchErrors(t *testing.T) {
 	})
 
 	t.Run("nil fetch function errors", func(t *testing.T) {
-		_, err := ResolveHonoredTLSProfile(context.Background(), nil, "test", FetchErrorPropagateExceptNotFound)
+		_, err := ResolveHonoredTLSProfile(context.Background(), nil, "test", FetchErrorPropagateExceptAbsent)
 		if err == nil {
 			t.Fatal("expected error for nil fetch")
 		}
@@ -132,7 +163,7 @@ func TestResolveHonoredTLSProfile_adherence(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := ResolveHonoredTLSProfile(context.Background(), func(context.Context) (*configv1.APIServer, error) {
 				return tc.apiServer, nil
-			}, "test", FetchErrorPropagateExceptNotFound)
+			}, "test", FetchErrorPropagateExceptAbsent)
 			if tc.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 					t.Fatalf("error = %v, want containing %q", err, tc.wantErr)
