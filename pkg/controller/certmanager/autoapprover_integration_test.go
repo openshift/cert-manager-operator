@@ -9,7 +9,6 @@ import (
 	"time"
 
 	operatorv1 "github.com/openshift/api/operator/v1"
-	configinformers "github.com/openshift/client-go/config/informers/externalversions"
 	applyoperatorv1 "github.com/openshift/client-go/operator/applyconfigurations/operator/v1"
 	"github.com/openshift/library-go/pkg/controller/factory"
 	"github.com/openshift/library-go/pkg/operator/events"
@@ -36,7 +35,6 @@ import (
 	operatorclients "github.com/openshift/cert-manager-operator/pkg/operator/clientset/versioned"
 	operatorinformers "github.com/openshift/cert-manager-operator/pkg/operator/informers/externalversions"
 	"github.com/openshift/cert-manager-operator/pkg/operator/operatorclient"
-	"github.com/openshift/cert-manager-operator/pkg/operator/utils"
 )
 
 // Real informers and API status subresources are necessary to prove that a
@@ -85,7 +83,7 @@ func TestAutoApproverIntegration(t *testing.T) {
 	recorder := events.NewInMemoryRecorder("auto-approver-integration", clock.RealClock{})
 	controllers := []factory.Controller{
 		NewCertManagerControllerStaticResourcesController(opClient, resourceapply.NewKubeClientHolder(kube), kubeInformers, recorder),
-		NewCertManagerControllerDeploymentController(opClient, operatorInformers, utils.OptionalInformer[configinformers.SharedInformerFactory]{}, kube, kubeInformers.InformersFor(operatorclient.TargetNamespace), recorder, "test", status.NewVersionGetter(), "", ""),
+		NewCertManagerControllerDeploymentController(opClient, operatorInformers, ClusterConfigInformers{}, kube, kubeInformers.InformersFor(operatorclient.TargetNamespace), recorder, "test", status.NewVersionGetter(), "", ""),
 		NewCertManagerAutoApproverController(opClient, operator.OperatorV1alpha1(), operatorInformers, kube, kubeInformers, recorder),
 	}
 	operatorInformers.Start(ctx.Done())

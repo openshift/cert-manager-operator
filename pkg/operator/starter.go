@@ -35,6 +35,10 @@ const (
 	resyncInterval = 10 * time.Minute
 )
 
+// apiServerGVR is apiservers.config.openshift.io, the cluster object that
+// carries the TLS security profile. MicroShift does not serve this resource.
+var apiServerGVR = configv1.GroupVersion.WithResource("apiservers")
+
 // TrustedCAConfigMapName is the trusted ca configmap name
 // provided as a runtime arg.
 var TrustedCAConfigMapName string
@@ -116,6 +120,16 @@ func RunOperator(ctx context.Context, cc *controllercmd.ControllerContext, tlsWa
 		return fmt.Errorf("failed to discover Infrastructure presence: %w", err)
 	}
 
+	optAPIServerInformer, err := utils.InitInformerIfAvailable(
+		utils.NewResourceDiscoverer(apiServerGVR, configClient.Discovery()),
+		func() configinformers.SharedInformerFactory {
+			return configinformers.NewSharedInformerFactory(configClient, resyncInterval)
+		},
+	)
+	if err != nil {
+		return fmt.Errorf("failed to discover APIServer presence: %w", err)
+	}
+
 	consoleDiscoverer := utils.NewResourceDiscoverer(certmanager.ConsoleYAMLSampleGVR, configClient.Discovery())
 	consoleAvailable, err := consoleDiscoverer.Discover()
 	if err != nil {
@@ -134,7 +148,10 @@ func RunOperator(ctx context.Context, cc *controllercmd.ControllerContext, tlsWa
 		kubeClient,
 		kubeInformersForNamespaces,
 		kubeInformersForNamespaces.InformersFor(operatorclient.TargetNamespace),
-		*optInfraInformer,
+		certmanager.ClusterConfigInformers{
+			Infrastructure: *optInfraInformer,
+			APIServer:      *optAPIServerInformer,
+		},
 		operatorClient,
 		certManagerInformers,
 		certManagerOperatorClient.OperatorV1alpha1(),
@@ -166,6 +183,9 @@ func RunOperator(ctx context.Context, cc *controllercmd.ControllerContext, tlsWa
 	// only start the informer if Infrastructure is found applicable
 	if optInfraInformer.Applicable() {
 		(*optInfraInformer.InformerFactory).Start(ctx.Done())
+	}
+	if optAPIServerInformer.Applicable() {
+		(*optAPIServerInformer.InformerFactory).Start(ctx.Done())
 	}
 
 	for _, controller := range controllersToStart {

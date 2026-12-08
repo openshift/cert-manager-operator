@@ -18,11 +18,18 @@ import (
 	"github.com/openshift/cert-manager-operator/pkg/operator/utils"
 )
 
+// ClusterConfigInformers holds optional OpenShift config informers. Each field
+// is populated only when discovery serves that resource.
+type ClusterConfigInformers struct {
+	Infrastructure utils.OptionalInformer[configinformers.SharedInformerFactory]
+	APIServer      utils.OptionalInformer[configinformers.SharedInformerFactory]
+}
+
 func newGenericDeploymentController(
 	controllerName, targetVersion, deploymentFile string,
 	operatorClient v1helpers.OperatorClientWithFinalizers,
 	certManagerOperatorInformers certmanoperatorinformers.SharedInformerFactory,
-	infraInformers utils.OptionalInformer[configinformers.SharedInformerFactory],
+	clusterInformers ClusterConfigInformers,
 	kubeClient kubernetes.Interface,
 	kubeInformersForTargetNamespace informers.SharedInformerFactory,
 	eventsRecorder events.Recorder,
@@ -56,8 +63,8 @@ func newGenericDeploymentController(
 		kubeInformersForTargetNamespace.Core().V1().Secrets().Informer(),
 	}
 
-	if infraInformers.Applicable() {
-		infraInformerFactory := (*infraInformers.InformerFactory)
+	if clusterInformers.Infrastructure.Applicable() {
+		infraInformerFactory := (*clusterInformers.Infrastructure.InformerFactory)
 
 		hooks = append(hooks, withCloudCredentials(
 			kubeInformersForTargetNamespace.Core().V1().Secrets(),
@@ -67,9 +74,15 @@ func newGenericDeploymentController(
 		))
 
 		informers = append(informers, infraInformerFactory.Config().V1().Infrastructures().Informer())
+	}
 
-		hooks = append(hooks, common.WithClusterTLSProfileFromAPIServer(infraInformerFactory.Config().V1().APIServers()))
-		informers = append(informers, infraInformerFactory.Config().V1().APIServers().Informer())
+	// Gate the APIServer watch on its own discovery. MicroShift serves neither
+	// Infrastructure nor APIServer; a cluster that has only one of them must
+	// not register the other informer.
+	if clusterInformers.APIServer.Applicable() {
+		apiServerInformerFactory := (*clusterInformers.APIServer.InformerFactory)
+		hooks = append(hooks, common.WithClusterTLSProfileFromAPIServer(apiServerInformerFactory.Config().V1().APIServers()))
+		informers = append(informers, apiServerInformerFactory.Config().V1().APIServers().Informer())
 	}
 
 	// Enable HTTPS metrics before unsupported overrides so break-glass can still win.
