@@ -515,7 +515,7 @@ func TestSetupWithManager(t *testing.T) {
 				mapper: newTestRESTMapper(tc.withCRP),
 				addErr: tc.addErr,
 			}
-			r, err := New(m)
+			r, err := New(m, true)
 			require.NoError(t, err)
 			err = r.SetupWithManager(m)
 			if tc.wantErr {
