@@ -151,11 +151,20 @@ endif
 
 BUNDLE_METADATA_OPTS ?= $(BUNDLE_CHANNELS) $(BUNDLE_DEFAULT_CHANNEL)
 
-# BUNDLE_GEN_FLAGS are the flags passed to the operator-sdk generate bundle command
-BUNDLE_GEN_FLAGS ?= -q --overwrite=false --version $(BUNDLE_VERSION) $(BUNDLE_METADATA_OPTS)
+# BUNDLE_PACKAGE_NAME is the OLM package identity.
+# Distinct from PROJECT projectName and CSV metadata.name (cert-manager-operator)
+# for legacy reasons. Pass --package only with --metadata; using it with
+# --manifests renames the CSV and creates a second clusterserviceversion file.
+BUNDLE_PACKAGE_NAME ?= openshift-cert-manager-operator
+
+# BUNDLE_MANIFEST_GEN_FLAGS are the flags used for bundle manifest generation.
+BUNDLE_MANIFEST_GEN_FLAGS ?= -q --overwrite=false --version $(BUNDLE_VERSION) $(BUNDLE_METADATA_OPTS) --manifests
 ifeq ($(USE_IMAGE_DIGESTS), true)
-	BUNDLE_GEN_FLAGS += --use-image-digests
+	BUNDLE_MANIFEST_GEN_FLAGS += --use-image-digests
 endif
+
+# BUNDLE_METADATA_GEN_FLAGS are the flags for updating the bundle metadata in Dockerfile and annotations.yaml.
+BUNDLE_METADATA_GEN_FLAGS ?= -q --overwrite --metadata --package=$(BUNDLE_PACKAGE_NAME) $(BUNDLE_METADATA_OPTS)
 
 # ============================================================================
 # Container Configuration
@@ -394,7 +403,8 @@ undeploy: $(KUSTOMIZE) ## Undeploy controller from the K8s cluster specified in 
 bundle: $(OPERATOR_SDK) $(KUSTOMIZE) manifests ## Generate bundle manifests and metadata, then validate generated files.
 	$(OPERATOR_SDK) generate kustomize manifests -q
 	cd config/manager && $(KUSTOMIZE) edit set image controller=$(IMG)
-	$(KUSTOMIZE) build config/manifests | $(OPERATOR_SDK) generate bundle $(BUNDLE_GEN_FLAGS)
+	$(KUSTOMIZE) build config/manifests | $(OPERATOR_SDK) generate bundle $(BUNDLE_MANIFEST_GEN_FLAGS)
+	$(OPERATOR_SDK) generate bundle $(BUNDLE_METADATA_GEN_FLAGS)
 	$(OPERATOR_SDK) bundle validate ./bundle
 
 .PHONY: bundle-build
