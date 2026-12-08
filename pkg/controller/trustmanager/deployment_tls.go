@@ -19,12 +19,16 @@ func (r *Reconciler) applyClusterTLSProfile(deployment *appsv1.Deployment) error
 	if r.CtrlClient == nil {
 		return nil
 	}
+	if !r.APIServerServed {
+		stripTrustManagerProfileTLSArgs(deployment)
+		return nil
+	}
 
 	effective, err := tlsprofile.ResolveHonoredTLSProfile(
 		r.ctx,
 		tlsprofile.NewClientReaderAPIServerFetch(r.CtrlClient),
 		"trust-manager",
-		tlsprofile.FetchErrorPropagateExceptNotFound,
+		tlsprofile.FetchErrorPropagateExceptAbsent,
 	)
 	if err != nil {
 		return err

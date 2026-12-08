@@ -6,7 +6,6 @@ import (
 	"time"
 
 	operatorv1 "github.com/openshift/api/operator/v1"
-	configinformers "github.com/openshift/client-go/config/informers/externalversions"
 	"github.com/openshift/library-go/pkg/controller/factory"
 	"github.com/openshift/library-go/pkg/operator/events"
 	"github.com/openshift/library-go/pkg/operator/resource/resourceread"
@@ -30,7 +29,6 @@ import (
 	operatorfake "github.com/openshift/cert-manager-operator/pkg/operator/clientset/versioned/fake"
 	operatorinformers "github.com/openshift/cert-manager-operator/pkg/operator/informers/externalversions"
 	"github.com/openshift/cert-manager-operator/pkg/operator/operatorclient"
-	"github.com/openshift/cert-manager-operator/pkg/operator/utils"
 )
 
 func TestAutoApproverState(t *testing.T) {
@@ -595,7 +593,7 @@ func (f *autoApproverTest) syncDeployment() error {
 	cm := f.certManager()
 	require.NoError(f.t, f.informers.Operator().V1alpha1().CertManagers().Informer().GetStore().Update(cm))
 	operatorClient := v1helpers.NewFakeOperatorClientWithObjectMeta(&cm.ObjectMeta, &cm.Spec.OperatorSpec, &cm.Status.OperatorStatus, nil)
-	controller := NewCertManagerControllerDeploymentController(operatorClient, f.informers, utils.OptionalInformer[configinformers.SharedInformerFactory]{}, f.kube, informers.NewSharedInformerFactory(f.kube, 0), f.syncCtx.Recorder(), "test", status.NewVersionGetter(), "", "")
+	controller := NewCertManagerControllerDeploymentController(operatorClient, f.informers, ClusterConfigInformers{}, f.kube, informers.NewSharedInformerFactory(f.kube, 0), f.syncCtx.Recorder(), "test", status.NewVersionGetter(), "", "")
 	return controller.Sync(f.t.Context(), f.syncCtx)
 }
 

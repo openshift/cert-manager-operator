@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 	"k8s.io/klog/v2"
@@ -18,10 +17,11 @@ import (
 // against when the profile is honored. When adherence does not honor the profile,
 // serving is left unchanged and a later profile-only edit does not restart the process.
 //
-// A missing APIServer (NotFound) is treated as empty: Intermediate spec, empty
-// adherence, serving unchanged. Other lookup failures are returned. An
-// unresolvable profile fails startup when adherence requires honoring it, and
-// is reported via ResolvedProfile.Unresolvable when it does not.
+// A missing APIServer object (NotFound) or a kind that is not served (NoMatch)
+// is treated as empty: Intermediate spec, empty adherence, serving unchanged.
+// Other lookup failures are returned. An unresolvable profile fails startup
+// when adherence requires honoring it, and is reported via
+// ResolvedProfile.Unresolvable when it does not.
 func ApplyClusterProfileToHTTPServingInfo(ctx context.Context, restConfig *rest.Config, serving *configv1.HTTPServingInfo) (ResolvedProfile, error) {
 	if serving == nil {
 		return ResolvedProfile{}, fmt.Errorf("HTTPServingInfo is nil")
@@ -34,10 +34,10 @@ func ApplyClusterProfileToHTTPServingInfo(ctx context.Context, restConfig *rest.
 
 	apiServer, err := fetch(ctx)
 	if err != nil {
-		if !apierrors.IsNotFound(err) {
+		if !IsAPIServerAbsent(err) {
 			return ResolvedProfile{}, fmt.Errorf("failed to get apiserver.config.openshift.io/cluster: %w", err)
 		}
-		klog.V(4).Info("apiserver.config.openshift.io/cluster not found; leaving operator serving unchanged")
+		klog.V(4).Infof("apiserver.config.openshift.io is not available; leaving operator serving unchanged: %v", err)
 		apiServer = &configv1.APIServer{}
 	}
 

@@ -152,7 +152,10 @@ func startControllerWithClusterTLS(ctx context.Context, c *controllercmd.Control
 			if err != nil {
 				return err
 			}
-			// Seed the live watcher from this same read. A second lookup inside
+			// Enabled means serving was configured from this read, including
+			// default TLS when the object or kind is absent. The live watch is
+			// gated later by discovery: object NotFound still needs a watch;
+			// kind not served must not register one. A second lookup inside
 			// RunOperator could observe a newer profile than the one just applied.
 			watchTLS = true
 		}

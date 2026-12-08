@@ -10,7 +10,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/selection"
@@ -22,6 +21,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	policyv1alpha1 "github.com/cert-manager/approver-policy/pkg/apis/policy/v1alpha1"
 	certmanagerv1 "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
@@ -144,6 +144,9 @@ type ControllerConfig struct {
 	EnableTrustManager          bool
 	EnableHTTP01Proxy           bool
 	EnableApproverPolicyManager bool
+	// APIServerServed is set from a single discovery pass in RunOperator.
+	// False (the zero value) skips APIServer cache entries and watches.
+	APIServerServed bool
 }
 
 func (config ControllerConfig) enabled() bool {
@@ -153,20 +156,43 @@ func (config ControllerConfig) enabled() bool {
 // NewControllerManager creates a unified manager for all enabled operand controllers.
 // It shares a single metrics server, cache, and client across all controllers.
 func NewControllerManager(config ControllerConfig) (*Manager, error) {
+	restConfig, err := ctrl.GetConfig()
+	if err != nil {
+		return nil, fmt.Errorf("failed to get rest config: %w", err)
+	}
+	return newControllerManager(restConfig, config, managerOptions{})
+}
+
+// managerOptions carries listen addresses overridden by tests. Zero values
+// keep the production ports.
+type managerOptions struct {
+	metricsBindAddress string
+	webhookPort        int
+}
+
+func newControllerManager(restConfig *rest.Config, config ControllerConfig, opts managerOptions) (*Manager, error) {
 	setupLog.Info("setting up unified operator manager")
 	setupLog.Info("controller", "version", version.Get())
 	setupLog.Info("enabled controllers", "istioCSR", config.EnableIstioCSR, "trustManager", config.EnableTrustManager,
 		"http01Proxy", config.EnableHTTP01Proxy, "approverPolicyManager", config.EnableApproverPolicyManager)
 
+	if !config.APIServerServed {
+		setupLog.Info("apiserver.config.openshift.io is not served; skipping the APIServer cache entry and watches, using default TLS settings")
+	}
+
 	cacheBuilder := newUnifiedCacheBuilder(config)
 
-	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
+	metricsBindAddress := opts.metricsBindAddress
+	if metricsBindAddress == "" {
+		metricsBindAddress = ":8085"
+	}
+	managerOpts := ctrl.Options{
 		Scheme:   scheme,
 		NewCache: cacheBuilder,
 		Logger:   ctrl.Log.WithName("operator-manager"),
 		// Use a separate port for the controller-runtime metrics server to avoid
 		// conflicting with the library-go metrics server on :8080.
-		Metrics: metricsserver.Options{BindAddress: ":8085"},
+		Metrics: metricsserver.Options{BindAddress: metricsBindAddress},
 		// CertificateRequestPolicy is optional. A typed read would use the cache, and
 		// starting an informer fails when the approver-policy CRD is not installed.
 		// DisableFor keeps the lookup on the API server, as the unstructured object did.
@@ -177,7 +203,17 @@ func NewControllerManager(config ControllerConfig) (*Manager, error) {
 				},
 			},
 		},
-	})
+	}
+	if !config.APIServerServed {
+		// A cached Get would start an informer for a kind discovery does not
+		// serve. Uncached Gets still fail with NoMatch; TLS helpers treat that
+		// as default TLS.
+		managerOpts.Client.Cache.DisableFor = append(managerOpts.Client.Cache.DisableFor, &configv1.APIServer{})
+	}
+	if opts.webhookPort != 0 {
+		managerOpts.WebhookServer = webhook.NewServer(webhook.Options{Port: opts.webhookPort})
+	}
+	mgr, err := ctrl.NewManager(restConfig, managerOpts)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create manager: %w", err)
 	}
@@ -190,7 +226,7 @@ func NewControllerManager(config ControllerConfig) (*Manager, error) {
 	}
 
 	if config.EnableTrustManager {
-		if err := setupTrustManagerController(mgr); err != nil {
+		if err := setupTrustManagerController(mgr, config.APIServerServed); err != nil {
 			return nil, err
 		}
 	}
@@ -239,8 +275,8 @@ func resolveIstioCSRTLSConfig(reader client.Reader) (istiocsr.TLSConfig, error) 
 	ctx := context.Background()
 	apiServer := &configv1.APIServer{}
 	if err := reader.Get(ctx, client.ObjectKey{Name: "cluster"}, apiServer); err != nil {
-		if apierrors.IsNotFound(err) {
-			setupLog.V(4).Info("apiserver.config.openshift.io/cluster not found; using default TLS config")
+		if tlsprofile.IsAPIServerAbsent(err) {
+			setupLog.V(4).Info("apiserver.config.openshift.io is not available; using default TLS config", "error", err)
 			return istiocsr.TLSConfig{}, nil
 		}
 		return istiocsr.TLSConfig{}, fmt.Errorf("failed to get apiserver.config.openshift.io/cluster: %w", err)
@@ -268,9 +304,9 @@ func resolveIstioCSRTLSConfig(reader client.Reader) (istiocsr.TLSConfig, error) 
 }
 
 // setupTrustManagerController creates and registers the TrustManager controller with the manager.
-func setupTrustManagerController(mgr ctrl.Manager) error {
+func setupTrustManagerController(mgr ctrl.Manager, apiServerServed bool) error {
 	setupLog.Info("setting up controller", "name", trustmanager.ControllerName)
-	r, err := trustmanager.New(mgr)
+	r, err := trustmanager.New(mgr, apiServerServed)
 	if err != nil {
 		return fmt.Errorf("failed to create %s reconciler object: %w", trustmanager.ControllerName, err)
 	}
@@ -341,7 +377,12 @@ func buildCacheObjectList(config ControllerConfig) (map[client.Object]cache.ByOb
 		objectList[&v1alpha1.TrustManager{}] = cache.ByObject{}
 		// Cluster APIServer is unlabelled; a dedicated informer keeps TLS
 		// profile/adherence Gets aligned with the controller watch.
-		objectList[&configv1.APIServer{}] = cache.ByObject{}
+		// Skip it when discovery does not serve the kind. Putting it in
+		// ByObject makes cache construction REST-map the type, which fails
+		// on MicroShift before the manager starts.
+		if config.APIServerServed {
+			objectList[&configv1.APIServer{}] = cache.ByObject{}
+		}
 	}
 
 	if config.EnableHTTP01Proxy {

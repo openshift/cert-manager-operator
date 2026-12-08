@@ -48,6 +48,10 @@ type Reconciler struct {
 	eventRecorder record.EventRecorder
 	log           logr.Logger
 	scheme        *runtime.Scheme
+
+	// APIServerServed is true when discovery lists apiserver.config.openshift.io.
+	// False skips the APIServer watch and keeps default TLS settings.
+	APIServerServed bool
 }
 
 // +kubebuilder:rbac:groups=operator.openshift.io,resources=trustmanagers,verbs=get;list;watch;update;patch
@@ -75,17 +79,18 @@ type Reconciler struct {
 // +kubebuilder:rbac:groups=config.openshift.io,resources=apiservers,verbs=get;list;watch
 
 // New returns a new Reconciler instance.
-func New(mgr ctrl.Manager) (*Reconciler, error) {
+func New(mgr ctrl.Manager, apiServerServed bool) (*Reconciler, error) {
 	c, err := common.NewClient(mgr)
 	if err != nil {
 		return nil, err
 	}
 	return &Reconciler{
-		CtrlClient:    c,
-		ctx:           context.Background(),
-		eventRecorder: mgr.GetEventRecorderFor(ControllerName),
-		log:           ctrl.Log.WithName(ControllerName),
-		scheme:        mgr.GetScheme(),
+		CtrlClient:      c,
+		ctx:             context.Background(),
+		eventRecorder:   mgr.GetEventRecorderFor(ControllerName),
+		log:             ctrl.Log.WithName(ControllerName),
+		scheme:          mgr.GetScheme(),
+		APIServerServed: apiServerServed,
 	}, nil
 }
 
@@ -168,8 +173,14 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&admissionregistrationv1.ValidatingWebhookConfiguration{}, handler.EnqueueRequestsFromMapFunc(mapFunc), controllerManagedResourcePredicates).
 		// Spec edits and deletes of the reserved policies enqueue Trust Manager
 		// so createOrApplyNetworkPolicies restores them.
-		Watches(&networkingv1.NetworkPolicy{}, handler.EnqueueRequestsFromMapFunc(mapFunc), controllerManagedResourcePredicates).
-		Watches(&configv1.APIServer{}, handler.EnqueueRequestsFromMapFunc(mapFunc), builder.WithPredicates(clusterAPIServerPredicate))
+		Watches(&networkingv1.NetworkPolicy{}, handler.EnqueueRequestsFromMapFunc(mapFunc), controllerManagedResourcePredicates)
+
+	// Watch the cluster APIServer only when discovery serves the kind.
+	// MicroShift does not. Registering the watch makes cache sync list a
+	// resource the API server does not have, and the manager never becomes ready.
+	if r.APIServerServed {
+		b = b.Watches(&configv1.APIServer{}, handler.EnqueueRequestsFromMapFunc(mapFunc), builder.WithPredicates(clusterAPIServerPredicate))
+	}
 
 	// Watch CertificateRequestPolicy only when discovery serves it. The CRD is in
 	// the operator bundle, but SetupWithManager can run before it is visible (or

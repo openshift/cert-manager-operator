@@ -6,6 +6,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
@@ -29,10 +30,17 @@ type FetchAPIServerFunc func(ctx context.Context) (*configv1.APIServer, error)
 type FetchErrorMode int
 
 const (
-	// FetchErrorPropagateExceptNotFound returns NotFound as a soft skip and
-	// propagates all other fetch errors.
-	FetchErrorPropagateExceptNotFound FetchErrorMode = iota
+	// FetchErrorPropagateExceptAbsent returns NotFound and NoMatch as a
+	// soft skip (object missing, or the kind is not served) and propagates
+	// all other fetch errors.
+	FetchErrorPropagateExceptAbsent FetchErrorMode = iota
 )
+
+// IsAPIServerAbsent reports whether err means apiserver.config.openshift.io is
+// unusable: the cluster object is missing, or discovery does not serve the kind.
+func IsAPIServerAbsent(err error) bool {
+	return err != nil && (apierrors.IsNotFound(err) || meta.IsNoMatchError(err))
+}
 
 // ObjectGetter is the Get subset used to fetch APIServer. It matches
 // common.CtrlClient's Get signature (no GetOption variadic), which is what
@@ -78,9 +86,9 @@ func ResolveHonoredTLSProfile(ctx context.Context, fetch FetchAPIServerFunc, com
 	apiServer, err := fetch(ctx)
 	if err != nil {
 		switch mode {
-		case FetchErrorPropagateExceptNotFound:
-			if apierrors.IsNotFound(err) {
-				klog.V(4).Infof("skipping cluster TLS profile for %s: apiserver.config.openshift.io/cluster not found", component)
+		case FetchErrorPropagateExceptAbsent:
+			if IsAPIServerAbsent(err) {
+				klog.V(4).Infof("skipping cluster TLS profile for %s: apiserver.config.openshift.io is not available: %v", component, err)
 				return nil, nil
 			}
 			return nil, fmt.Errorf("failed to get apiserver.config.openshift.io/cluster: %w", err)

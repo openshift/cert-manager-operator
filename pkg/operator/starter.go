@@ -35,6 +35,10 @@ const (
 	resyncInterval = 10 * time.Minute
 )
 
+// apiServerGVR is apiservers.config.openshift.io, the cluster object that
+// carries the TLS security profile. MicroShift does not serve this resource.
+var apiServerGVR = configv1.GroupVersion.WithResource("apiservers")
+
 // TrustedCAConfigMapName is the trusted ca configmap name
 // provided as a runtime arg.
 var TrustedCAConfigMapName string
@@ -48,8 +52,14 @@ var CloudCredentialSecret string
 var UnsupportedAddonFeatures string
 
 // OperatorTLSWatch is the cluster TLS profile applied (or deliberately skipped)
-// on the operator metrics server at process start. Enabled is false when there
-// is no HTTPS server to reconfigure, or when startup could not read a baseline.
+// on the operator metrics server at process start.
+//
+// Enabled means the HTTPS metrics server was configured and a baseline was
+// captured. That includes the default-TLS path when the APIServer object is
+// missing or the kind is not served. It is not the watch gate: an OpenShift
+// cluster with a missing object still needs the watch, while MicroShift
+// (kind not served) must not register one. startTLSSecurityProfileWatcher
+// uses discovery (Applicable) for that decision.
 type OperatorTLSWatch struct {
 	Resolved tlsprofile.ResolvedProfile
 	Enabled  bool
@@ -101,10 +111,6 @@ func RunOperator(ctx context.Context, cc *controllercmd.ControllerContext, tlsWa
 		return err
 	}
 
-	if err := startTLSSecurityProfileWatcher(ctx, configClient, tlsWatch); err != nil {
-		return err
-	}
-
 	infraGVR := configv1.GroupVersion.WithResource("infrastructures")
 	optInfraInformer, err := utils.InitInformerIfAvailable(
 		utils.NewResourceDiscoverer(infraGVR, configClient.Discovery()),
@@ -114,6 +120,20 @@ func RunOperator(ctx context.Context, cc *controllercmd.ControllerContext, tlsWa
 	)
 	if err != nil {
 		return fmt.Errorf("failed to discover Infrastructure presence: %w", err)
+	}
+
+	optAPIServerInformer, err := utils.InitInformerIfAvailable(
+		utils.NewResourceDiscoverer(apiServerGVR, configClient.Discovery()),
+		func() configinformers.SharedInformerFactory {
+			return configinformers.NewSharedInformerFactory(configClient, resyncInterval)
+		},
+	)
+	if err != nil {
+		return fmt.Errorf("failed to discover APIServer presence: %w", err)
+	}
+
+	if err := startTLSSecurityProfileWatcher(*optAPIServerInformer, tlsWatch); err != nil {
+		return err
 	}
 
 	consoleDiscoverer := utils.NewResourceDiscoverer(certmanager.ConsoleYAMLSampleGVR, configClient.Discovery())
@@ -134,7 +154,10 @@ func RunOperator(ctx context.Context, cc *controllercmd.ControllerContext, tlsWa
 		kubeClient,
 		kubeInformersForNamespaces,
 		kubeInformersForNamespaces.InformersFor(operatorclient.TargetNamespace),
-		*optInfraInformer,
+		certmanager.ClusterConfigInformers{
+			Infrastructure: *optInfraInformer,
+			APIServer:      *optAPIServerInformer,
+		},
 		operatorClient,
 		certManagerInformers,
 		certManagerOperatorClient.OperatorV1alpha1(),
@@ -167,6 +190,9 @@ func RunOperator(ctx context.Context, cc *controllercmd.ControllerContext, tlsWa
 	if optInfraInformer.Applicable() {
 		(*optInfraInformer.InformerFactory).Start(ctx.Done())
 	}
+	if optAPIServerInformer.Applicable() {
+		(*optAPIServerInformer.InformerFactory).Start(ctx.Done())
+	}
 
 	for _, controller := range controllersToStart {
 		go controller.Run(ctx, 1)
@@ -175,12 +201,7 @@ func RunOperator(ctx context.Context, cc *controllercmd.ControllerContext, tlsWa
 	if err := setupFeatureGates(); err != nil {
 		return err
 	}
-	controllerConfig := ControllerConfig{
-		EnableIstioCSR:              features.IsIstioCSRFeatureGateEnabled(),
-		EnableTrustManager:          features.IsTrustManagerFeatureGateEnabled(),
-		EnableHTTP01Proxy:           features.DefaultFeatureGate.Enabled(v1alpha1.FeatureHTTP01Proxy),
-		EnableApproverPolicyManager: features.IsApproverPolicyManagerFeatureGateEnabled(),
-	}
+	controllerConfig := newOperatorControllerConfig(*optAPIServerInformer)
 	if controllerConfig.enabled() {
 		// Create unified manager for all enabled operand controllers
 		manager, err := NewControllerManager(controllerConfig)
@@ -203,12 +224,16 @@ func RunOperator(ctx context.Context, cc *controllercmd.ControllerContext, tlsWa
 // TLS profile changes, or when whether that profile is honored changes. The
 // metrics HTTPS server is configured only at process start, so it cannot pick
 // up either change in place. A profile edit that stays on Legacy does not restart.
-func startTLSSecurityProfileWatcher(ctx context.Context, configClient configv1client.Interface, tlsWatch OperatorTLSWatch) error {
+func startTLSSecurityProfileWatcher(optAPIServerInformer utils.OptionalInformer[configinformers.SharedInformerFactory], tlsWatch OperatorTLSWatch) error {
 	if !tlsWatch.Enabled {
 		return nil
 	}
+	if !optAPIServerInformer.Applicable() {
+		// Kind is not served. Do not register a watch that cannot list.
+		// newControllerManager logs this skip once at manager setup.
+		return nil
+	}
 
-	configInformers := configinformers.NewSharedInformerFactory(configClient, resyncInterval)
 	tlsWatcher := &tlsprofile.SecurityProfileWatcher{
 		InitialTLSProfileSpec:     tlsWatch.Resolved.Spec,
 		InitialTLSAdherencePolicy: tlsWatch.Resolved.Adherence,
@@ -224,11 +249,24 @@ func startTLSSecurityProfileWatcher(ctx context.Context, configClient configv1cl
 			}
 		},
 	}
-	if err := tlsWatcher.Start(configInformers.Config().V1().APIServers()); err != nil {
+	factory := *optAPIServerInformer.InformerFactory
+	if err := tlsWatcher.Start(factory.Config().V1().APIServers()); err != nil {
 		return fmt.Errorf("failed to start TLS security profile watcher: %w", err)
 	}
-	go configInformers.Start(ctx.Done())
 	return nil
+}
+
+// newOperatorControllerConfig copies the single APIServer discovery result
+// into ControllerConfig. Applicable false (MicroShift) fail-closes the
+// cache entry and watches.
+func newOperatorControllerConfig(optAPIServerInformer utils.OptionalInformer[configinformers.SharedInformerFactory]) ControllerConfig {
+	return ControllerConfig{
+		EnableIstioCSR:              features.IsIstioCSRFeatureGateEnabled(),
+		EnableTrustManager:          features.IsTrustManagerFeatureGateEnabled(),
+		EnableHTTP01Proxy:           features.DefaultFeatureGate.Enabled(v1alpha1.FeatureHTTP01Proxy),
+		EnableApproverPolicyManager: features.IsApproverPolicyManagerFeatureGateEnabled(),
+		APIServerServed:             optAPIServerInformer.Applicable(),
+	}
 }
 
 // setupFeatureGates applies operator feature flags from UnsupportedAddonFeatures
