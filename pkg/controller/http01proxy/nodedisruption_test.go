@@ -18,6 +18,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	configv1 "github.com/openshift/api/config/v1"
+	mcfgv1 "github.com/openshift/api/machineconfiguration/v1"
 	operatorv1 "github.com/openshift/api/operator/v1"
 
 	v1alpha1 "github.com/openshift/cert-manager-operator/api/operator/v1alpha1"
@@ -61,19 +62,24 @@ func documentedPolicies() operatorv1.NodeDisruptionPolicyClusterStatus {
 }
 
 // machineConfigurationGet returns a Get stub that serves the cluster
-// MachineConfiguration with the given policies in status.
+// MachineConfiguration with the given policies in status, and the managed
+// MachineConfig as existing.
 func machineConfigurationGet(policies operatorv1.NodeDisruptionPolicyClusterStatus) func(context.Context, client.ObjectKey, client.Object) error {
 	return func(_ context.Context, key client.ObjectKey, obj client.Object) error {
-		mc, ok := obj.(*operatorv1.MachineConfiguration)
-		if !ok {
+		switch o := obj.(type) {
+		case *mcfgv1.MachineConfig:
+			o.SetName(key.Name)
+			return nil
+		case *operatorv1.MachineConfiguration:
+			if key.Name != machineConfigurationName {
+				return fmt.Errorf("Get MachineConfiguration %q, want %q", key.Name, machineConfigurationName)
+			}
+			o.SetName(key.Name)
+			o.Status.NodeDisruptionPolicyStatus.ClusterPolicies = policies
+			return nil
+		default:
 			return fmt.Errorf("unexpected Get for %T", obj)
 		}
-		if key.Name != machineConfigurationName {
-			return fmt.Errorf("Get MachineConfiguration %q, want %q", key.Name, machineConfigurationName)
-		}
-		mc.SetName(key.Name)
-		mc.Status.NodeDisruptionPolicyStatus.ClusterPolicies = policies
-		return nil
 	}
 }
 
@@ -371,4 +377,98 @@ func TestRenderedMachineConfigMatchesNodeDisruptionNames(t *testing.T) {
 	if contents := extractUnitContents(t, mc); !strings.Contains(contents, nftRulesFilePath) {
 		t.Errorf("unit does not load %s", nftRulesFilePath)
 	}
+}
+
+// TestCleanUpSkipsPolicyCheckWithoutMachineConfig: removing a MachineConfig
+// that does not exist cannot degrade the pool, so matching policies must not
+// hold up cleanup (for example a CR that never got past platform validation).
+func TestCleanUpSkipsPolicyCheckWithoutMachineConfig(t *testing.T) {
+	for name, absentErr := range map[string]error{
+		"not found": errors.NewNotFound(machineConfigGR, machineConfigName),
+		"API not served": &meta.NoKindMatchError{
+			GroupKind:        schema.GroupKind{Group: "machineconfiguration.openshift.io", Kind: "MachineConfig"},
+			SearchedVersions: []string{"v1"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fakeClient := &fakes.FakeCtrlClient{}
+			policyGet := machineConfigurationGet(documentedPolicies())
+			fakeClient.GetCalls(func(ctx context.Context, key client.ObjectKey, obj client.Object) error {
+				if _, ok := obj.(*mcfgv1.MachineConfig); ok {
+					return absentErr
+				}
+				return policyGet(ctx, key, obj)
+			})
+			r := newTestReconciler(fakeClient)
+
+			if err := r.cleanUp(context.Background(), testProxy()); err != nil {
+				t.Fatalf("cleanUp error = %v, want nil", err)
+			}
+			for i := range fakeClient.GetCallCount() {
+				if _, _, obj := fakeClient.GetArgsForCall(i); obj != nil {
+					if _, ok := obj.(*operatorv1.MachineConfiguration); ok {
+						t.Error("read the MachineConfiguration although there is no MachineConfig to remove")
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestCleanUpMachineConfigGetErrorKeepsMachineConfig(t *testing.T) {
+	fakeClient := &fakes.FakeCtrlClient{}
+	fakeClient.GetCalls(func(_ context.Context, _ client.ObjectKey, obj client.Object) error {
+		if _, ok := obj.(*mcfgv1.MachineConfig); ok {
+			return fmt.Errorf("api server unavailable")
+		}
+		return nil
+	})
+	r := newTestReconciler(fakeClient)
+
+	if err := r.cleanUp(context.Background(), testProxy()); err == nil || isRemovalBlocked(err) {
+		t.Fatalf("cleanUp error = %v, want a plain error", err)
+	}
+	if n := fakeClient.DeleteCallCount(); n != 0 {
+		t.Errorf("Delete called %d times, want 0", n)
+	}
+}
+
+func TestSetCleanUpBlockedCondition(t *testing.T) {
+	blocked := fmt.Errorf("%w: remove the entries", errRemovalBlockedByNodeDisruptionPolicy)
+	wantMsg := "deletion is waiting: " + blocked.Error()
+
+	t.Run("replaces an earlier message with the same status and reason", func(t *testing.T) {
+		fakeClient := &fakes.FakeCtrlClient{}
+		r := newTestReconciler(fakeClient)
+		proxy := testProxy()
+		proxy.Status.SetCondition(v1alpha1.Degraded, metav1.ConditionFalse, v1alpha1.ReasonReady, "")
+		proxy.Status.SetCondition(v1alpha1.Ready, metav1.ConditionFalse, v1alpha1.ReasonInProgress, "reconciliation failed, retrying: an earlier MachineConfig error")
+		fakeClient.GetCalls(func(_ context.Context, _ client.ObjectKey, obj client.Object) error {
+			proxy.DeepCopyInto(obj.(*v1alpha1.HTTP01Proxy))
+			return nil
+		})
+
+		if err := r.setCleanUpBlockedCondition(context.Background(), proxy, blocked); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		ready := lastStatusCondition(t, fakeClient, v1alpha1.Ready)
+		if ready == nil || ready.Message != wantMsg {
+			t.Fatalf("Ready = %+v, want message %q", ready, wantMsg)
+		}
+	})
+
+	t.Run("does not write status when nothing changed", func(t *testing.T) {
+		fakeClient := &fakes.FakeCtrlClient{}
+		r := newTestReconciler(fakeClient)
+		proxy := testProxy()
+		proxy.Status.SetCondition(v1alpha1.Degraded, metav1.ConditionFalse, v1alpha1.ReasonReady, "")
+		proxy.Status.SetCondition(v1alpha1.Ready, metav1.ConditionFalse, v1alpha1.ReasonInProgress, wantMsg)
+
+		if err := r.setCleanUpBlockedCondition(context.Background(), proxy, blocked); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if n := fakeClient.StatusUpdateCallCount(); n != 0 {
+			t.Errorf("StatusUpdate called %d times, want 0", n)
+		}
+	})
 }

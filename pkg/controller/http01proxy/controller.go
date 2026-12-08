@@ -114,15 +114,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			if isRemovalBlocked(err) {
 				// Keep the finalizer and report why in the Ready condition,
 				// then check again after defaultRequeueTime.
-				return common.HandleReconcileResult(
-					&proxy.Status.ConditionalStatus,
-					common.NewRetryRequiredError(err, "deletion of %q http01proxy is waiting", req.NamespacedName),
-					r.log.WithValues("name", proxy.GetName()),
-					func(prependErr error) error {
-						return r.updateCondition(ctx, proxy, prependErr)
-					},
-					defaultRequeueTime,
-				)
+				if err := r.setCleanUpBlockedCondition(ctx, proxy, err); err != nil {
+					return ctrl.Result{}, err
+				}
+				return ctrl.Result{RequeueAfter: defaultRequeueTime}, nil
 			}
 			return ctrl.Result{}, fmt.Errorf("clean up failed for %q http01proxy deletion: %w", req.NamespacedName, err)
 		}
@@ -171,13 +166,21 @@ func (r *Reconciler) processReconcileRequest(ctx context.Context, proxy *v1alpha
 func (r *Reconciler) cleanUp(ctx context.Context, proxy *v1alpha1.HTTP01Proxy) error {
 	r.log.V(1).Info("cleaning up http01proxy resources", "name", proxy.GetName())
 
-	blocker, err := r.machineConfigRemovalBlocker(ctx)
+	// Only a removal can degrade the pool, so check the policies only when
+	// there is a MachineConfig to remove.
+	exists, err := r.machineConfigExists(ctx)
 	if err != nil {
 		return err
 	}
-	if blocker != "" {
-		r.eventRecorder.Event(proxy, corev1.EventTypeWarning, "CleanUpBlocked", blocker)
-		return fmt.Errorf("%w: %s", errRemovalBlockedByNodeDisruptionPolicy, blocker)
+	if exists {
+		blocker, err := r.machineConfigRemovalBlocker(ctx)
+		if err != nil {
+			return err
+		}
+		if blocker != "" {
+			r.eventRecorder.Event(proxy, corev1.EventTypeWarning, "CleanUpBlocked", blocker)
+			return fmt.Errorf("%w: %s", errRemovalBlockedByNodeDisruptionPolicy, blocker)
+		}
 	}
 
 	r.eventRecorder.Eventf(proxy, corev1.EventTypeNormal, "CleanUp", "cleaning up resources for http01proxy %s", proxy.GetName())

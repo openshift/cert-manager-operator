@@ -9,9 +9,12 @@ import (
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
 	operatorv1 "github.com/openshift/api/operator/v1"
+
+	v1alpha1 "github.com/openshift/cert-manager-operator/api/operator/v1alpha1"
 )
 
 // errRemovalBlockedByNodeDisruptionPolicy marks a cleanUp that left the
@@ -121,4 +124,24 @@ func actionTypes(actions []operatorv1.NodeDisruptionPolicyStatusAction) string {
 		names = append(names, string(a.Type))
 	}
 	return strings.Join(names, ", ")
+}
+
+// setCleanUpBlockedCondition reports a blocked deletion in the Ready
+// condition. Unlike HandleReconcileResult, it also rewrites the message when
+// only the message changed, so Ready names the blocking policies even if an
+// earlier failure already left it False/Progressing. It writes status only
+// when something changed.
+func (r *Reconciler) setCleanUpBlockedCondition(ctx context.Context, proxy *v1alpha1.HTTP01Proxy, blockedErr error) error {
+	msg := fmt.Sprintf("deletion is waiting: %v", blockedErr)
+	changed := proxy.Status.SetCondition(v1alpha1.Degraded, metav1.ConditionFalse, v1alpha1.ReasonReady, "")
+	if proxy.Status.SetCondition(v1alpha1.Ready, metav1.ConditionFalse, v1alpha1.ReasonInProgress, msg) {
+		changed = true
+	} else if ready := proxy.Status.GetCondition(v1alpha1.Ready); ready.Message != msg {
+		ready.Message = msg
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	return r.updateStatus(ctx, proxy)
 }
