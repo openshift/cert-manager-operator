@@ -23,6 +23,17 @@ const (
 
 	machineConfigName = "98-nftables-crtmgr-http01-dnat"
 
+	// nftRulesFilePath and dnatUnitName are the file and systemd unit that
+	// the MachineConfig template writes; TestRenderedMachineConfigMatchesNodeDisruptionNames
+	// keeps them in sync with bindata/http01proxy/machineconfig.yaml.tmpl.
+	nftRulesFilePath = "/etc/sysconfig/nftables-crtmgr-http01.conf"
+	dnatUnitName     = "crtmgr-http01-dnat.service"
+
+	// machineConfigurationName is the cluster-scoped MachineConfiguration
+	// (machineconfigurations.operator.openshift.io) that holds node
+	// disruption policies.
+	machineConfigurationName = "cluster"
+
 	// machineConfigFingerprintAnnotation records the fingerprint of the last
 	// applied rendered spec; see setMachineConfigFingerprint for why the spec
 	// is compared via this annotation rather than directly.
