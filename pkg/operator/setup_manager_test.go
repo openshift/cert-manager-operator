@@ -46,7 +46,7 @@ func TestBuildCacheObjectList(t *testing.T) {
 		},
 		{
 			name:                  "multiple controllers enabled (labels merge)",
-			config:                ControllerConfig{EnableIstioCSR: true, EnableTrustManager: true},
+			config:                ControllerConfig{EnableIstioCSR: true, EnableTrustManager: true, APIServerServed: true},
 			wantDeploymentMatches: []string{istiocsr.RequestEnqueueLabelValue, trustmanager.RequestEnqueueLabelValue},
 		},
 		{
@@ -210,7 +210,7 @@ func TestControllerConfigAndCacheCombinations(t *testing.T) {
 		},
 		{
 			name:               "TrustManager only",
-			config:             ControllerConfig{EnableTrustManager: true},
+			config:             ControllerConfig{EnableTrustManager: true, APIServerServed: true},
 			wantManagerEnabled: true,
 		},
 		{
@@ -220,7 +220,7 @@ func TestControllerConfigAndCacheCombinations(t *testing.T) {
 		},
 		{
 			name:               "IstioCSR and TrustManager",
-			config:             ControllerConfig{EnableIstioCSR: true, EnableTrustManager: true},
+			config:             ControllerConfig{EnableIstioCSR: true, EnableTrustManager: true, APIServerServed: true},
 			wantManagerEnabled: true,
 		},
 		{
@@ -230,7 +230,7 @@ func TestControllerConfigAndCacheCombinations(t *testing.T) {
 		},
 		{
 			name:               "TrustManager and ApproverPolicyManager",
-			config:             ControllerConfig{EnableTrustManager: true, EnableApproverPolicyManager: true},
+			config:             ControllerConfig{EnableTrustManager: true, EnableApproverPolicyManager: true, APIServerServed: true},
 			wantManagerEnabled: true,
 		},
 		{
@@ -239,6 +239,7 @@ func TestControllerConfigAndCacheCombinations(t *testing.T) {
 				EnableIstioCSR:              true,
 				EnableTrustManager:          true,
 				EnableApproverPolicyManager: true,
+				APIServerServed:             true,
 			},
 			wantManagerEnabled: true,
 		},
@@ -299,7 +300,7 @@ func TestControllerConfigAndCacheCombinations(t *testing.T) {
 
 			// TrustManager watches cluster TLS profile changes without a label filter.
 			_, apiServerEntry, found := findExistingCacheEntry(objects, &configv1.APIServer{})
-			assert.Equal(t, tt.config.EnableTrustManager, found, "APIServer cache entry")
+			assert.Equal(t, tt.config.EnableTrustManager && tt.config.APIServerServed, found, "APIServer cache entry")
 			if found {
 				expectedCacheEntries++
 				assert.Nil(t, apiServerEntry.Label, "APIServer must be unfiltered")
@@ -390,6 +391,23 @@ func TestControllerConfigAndCacheCombinations(t *testing.T) {
 
 			assert.Len(t, objects, expectedCacheEntries, "cache must contain only the expected resource types")
 		})
+	}
+}
+
+func TestBuildCacheObjectListSkipsAPIServerWhenKindNotServed(t *testing.T) {
+	absent, err := buildCacheObjectList(ControllerConfig{EnableTrustManager: true})
+	require.NoError(t, err)
+	_, _, found := findExistingCacheEntry(absent, &configv1.APIServer{})
+	assert.False(t, found, "APIServer cache entry must be omitted when the kind is not served")
+	_, _, trustManagerFound := findExistingCacheEntry(absent, &v1alpha1.TrustManager{})
+	assert.True(t, trustManagerFound, "TrustManager cache entry stays when APIServer is not served")
+
+	served, err := buildCacheObjectList(ControllerConfig{EnableTrustManager: true, APIServerServed: true})
+	require.NoError(t, err)
+	_, entry, found := findExistingCacheEntry(served, &configv1.APIServer{})
+	assert.True(t, found, "APIServer cache entry is registered when the kind is served")
+	if found {
+		assert.Nil(t, entry.Label, "APIServer must be unfiltered")
 	}
 }
 

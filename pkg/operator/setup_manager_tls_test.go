@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -72,6 +73,13 @@ func TestResolveIstioCSRTLSConfig(t *testing.T) {
 			name:   "apiserver/cluster not found uses default TLS config",
 			reader: &stubReader{getErr: apierrors.NewNotFound(schema.GroupResource{Group: "config.openshift.io", Resource: "apiservers"}, "cluster")},
 			want:   istiocsr.TLSConfig{},
+		},
+		{
+			name: "apiserver kind not served uses default TLS config",
+			reader: &stubReader{getErr: &meta.NoKindMatchError{
+				GroupKind: schema.GroupKind{Group: configv1.GroupName, Kind: "APIServer"},
+			}},
+			want: istiocsr.TLSConfig{},
 		},
 		{
 			name:    "apiserver/cluster read error is returned",
