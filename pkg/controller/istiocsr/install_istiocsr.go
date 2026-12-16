@@ -41,6 +41,13 @@ func (r *Reconciler) reconcileIstioCSRDeployment(istiocsr *v1alpha1.IstioCSR, is
 		return err
 	}
 
+	if r.admissionPolicy.APIAvailable {
+		if err := r.createOrApplyConfigMapCreatePolicy(istiocsr, resourceLabels); err != nil {
+			r.log.Error(err, "failed to reconcile configmap create admission policy")
+			return err
+		}
+	}
+
 	if err := r.createOrApplyCertificates(istiocsr, resourceLabels, istioCSRCreateRecon); err != nil {
 		r.log.Error(err, "failed to reconcile certificate resource")
 		return err
