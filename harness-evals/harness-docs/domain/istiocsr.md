@@ -68,9 +68,11 @@ Condition types (`conditions.go`): `Ready`, `Degraded`. Reasons: `Failed`, `Read
 | Image | `RELATED_IMAGE_CERT_MANAGER_ISTIOCSR` | `istiocsr/constants.go` |
 | Apply | Exists? update via `UpdateWithRetry`; else Create | e.g. `services.go`, `deployments.go` |
 | Singleton | Disallows multiple IstioCSR instances | `disallowMultipleIstioCSRInstances` |
-| Watches | Certificate, Deployment, RBAC, Service, SA, ConfigMap, Secret (metadata), NetworkPolicy, Issuer, ClusterIssuer | `controller.go` |
+| Watches | Certificate, Deployment, RBAC, Service, SA, ConfigMap, Secret (metadata), NetworkPolicy, Issuer, ClusterIssuer, Namespace (create/label changes), VAP/VAPB when served | `controller.go` |
 | Labels | Managed label value `cert-manager-istio-csr`; watch label `istiocsr.openshift.operator.io/watched-by` | `constants.go` |
 | Finalizer | `istiocsr.openshift.operator.io/cert-manager-istio-csr-controller` | `constants.go` |
+| Admission policies | Installed only when VAP v1 is served (startup discovery). IstioCSR create/update limited to cluster admins (SSA, own reconciler, opt-out `DISABLE_ISTIOCSR_ADMISSION_POLICY`; operator SA from `OPERATOR_NAMESPACE`/`OPERATOR_SERVICE_ACCOUNT_NAME` and finalizer removal during deletion are not matched); operand SA may create only `istio-ca-root-cert` (Create+Update in the IstioCSR reconcile) | `admission_policy*.go`, `pkg/operator/istiocsr_admission_policy.go` |
+| ConfigMap RBAC | Selector unset: ClusterRole grants ConfigMap create. Selector set: ClusterRole keeps cluster-wide list/watch; per-namespace `cert-manager-istio-csr-configmap` Role/RoleBinding in matching namespaces, created before the ClusterRole is narrowed; stale grants removed | `namespaced_rbac.go`, `rbacs.go` |
 
 ## Common Mistakes
 
