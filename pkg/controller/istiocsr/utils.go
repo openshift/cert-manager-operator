@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strings"
 
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
@@ -200,6 +201,18 @@ func hasObjectChanged(desired, fetched client.Object) bool {
 			panic("failed to convert fetched to *networkingv1.NetworkPolicy")
 		}
 		objectModified = networkPolicySpecModified(desiredObj, fetchedNetworkPolicy)
+	case *admissionregistrationv1.ValidatingAdmissionPolicy:
+		fetchedPolicy, ok := fetched.(*admissionregistrationv1.ValidatingAdmissionPolicy)
+		if !ok {
+			panic("failed to convert fetched to *admissionregistrationv1.ValidatingAdmissionPolicy")
+		}
+		objectModified = admissionPolicySpecModified(desiredObj, fetchedPolicy)
+	case *admissionregistrationv1.ValidatingAdmissionPolicyBinding:
+		fetchedBinding, ok := fetched.(*admissionregistrationv1.ValidatingAdmissionPolicyBinding)
+		if !ok {
+			panic("failed to convert fetched to *admissionregistrationv1.ValidatingAdmissionPolicyBinding")
+		}
+		objectModified = admissionPolicyBindingSpecModified(desiredObj, fetchedBinding)
 	case *corev1.ServiceAccount:
 		// No spec to compare; drift is labels/annotations only, ObjectMetadataModified() handles it.
 	default:

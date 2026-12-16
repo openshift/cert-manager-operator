@@ -181,6 +181,12 @@ func RunOperator(ctx context.Context, cc *controllercmd.ControllerContext, tlsWa
 		EnableHTTP01Proxy:           features.DefaultFeatureGate.Enabled(v1alpha1.FeatureHTTP01Proxy),
 		EnableApproverPolicyManager: features.IsApproverPolicyManagerFeatureGateEnabled(),
 	}
+	if controllerConfig.EnableIstioCSR {
+		controllerConfig.IstioCSRAdmissionPolicy, err = resolveIstioCSRAdmissionPolicyConfig(kubeClient.Discovery(), os.LookupEnv)
+		if err != nil {
+			return fmt.Errorf("failed to resolve IstioCSR admission policy configuration: %w", err)
+		}
+	}
 	if controllerConfig.enabled() {
 		// Create unified manager for all enabled operand controllers
 		manager, err := NewControllerManager(controllerConfig)
