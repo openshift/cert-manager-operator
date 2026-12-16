@@ -18,6 +18,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -172,7 +173,29 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&networkingv1.NetworkPolicy{}, handler.EnqueueRequestsFromMapFunc(mapFunc), controllerManagedResourcePredicates).
 		Watches(&certmanagerv1.Issuer{}, handler.EnqueueRequestsFromMapFunc(mapFunc), controllerWatchResourcePredicates).
 		Watches(&certmanagerv1.ClusterIssuer{}, handler.EnqueueRequestsFromMapFunc(mapFunc), controllerWatchResourcePredicates).
+		// Namespaces are not labeled by the controller; the default cache informer is used and
+		// the predicate keeps only events that can change the istioDataPlaneNamespaceSelector matches.
+		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.mapNamespaceToIstioCSR), builder.WithPredicates(namespaceSelectorWatchPredicate())).
 		Complete(r)
+}
+
+// namespaceSelectorWatchPredicate passes namespace creation and namespace label changes, which
+// can change the set of namespaces selected by istioDataPlaneNamespaceSelector. Deletes and
+// other updates are ignored: deleting a namespace removes its namespaced RBAC, and the Role and
+// RoleBinding watches already enqueue the IstioCSR when that happens.
+func namespaceSelectorWatchPredicate() predicate.Funcs {
+	return predicate.Funcs{
+		CreateFunc: func(event.CreateEvent) bool {
+			return true
+		},
+		UpdateFunc: predicate.LabelChangedPredicate{}.Update,
+		DeleteFunc: func(event.DeleteEvent) bool {
+			return false
+		},
+		GenericFunc: func(event.GenericEvent) bool {
+			return false
+		},
+	}
 }
 
 // Reconcile function to compare the state specified by the IstioCSR object against the actual cluster state,
@@ -258,4 +281,25 @@ func (r *Reconciler) cleanUp(istiocsr *v1alpha1.IstioCSR) (bool, error) {
 	// any of OpenShift Service Mesh or Istiod deployments to avoid disruptions across cluster.
 	r.eventRecorder.Eventf(istiocsr, corev1.EventTypeWarning, "RemoveDeployment", "%s/%s istiocsr marked for deletion, remove reference in istiod deployment and remove all resources created for istiocsr deployment", istiocsr.GetNamespace(), istiocsr.GetName())
 	return false, nil
+}
+
+// mapNamespaceToIstioCSR enqueues every IstioCSR that sets istioDataPlaneNamespaceSelector, so
+// namespace-scoped ConfigMap RBAC follows namespace creation and label changes.
+func (r *Reconciler) mapNamespaceToIstioCSR(ctx context.Context, obj client.Object) []reconcile.Request {
+	istiocsrList := &v1alpha1.IstioCSRList{}
+	if err := r.List(ctx, istiocsrList); err != nil {
+		r.log.Error(err, "failed to list istiocsr resources for namespace event", "namespace", obj.GetName())
+		return nil
+	}
+	requests := make([]reconcile.Request, 0, len(istiocsrList.Items))
+	for i := range istiocsrList.Items {
+		item := &istiocsrList.Items[i]
+		if !namespaceSelectorConfigured(item) {
+			continue
+		}
+		requests = append(requests, reconcile.Request{
+			NamespacedName: types.NamespacedName{Namespace: item.GetNamespace(), Name: item.GetName()},
+		})
+	}
+	return requests
 }
