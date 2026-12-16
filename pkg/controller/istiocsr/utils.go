@@ -6,12 +6,15 @@ import (
 	"fmt"
 	"maps"
 	"reflect"
+	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/serializer"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
@@ -205,6 +208,54 @@ func hasObjectChanged(desired, fetched client.Object) bool {
 	return objectModified || common.ObjectMetadataModified(desired, fetched)
 }
 
+// createOrUpdateObject creates desired when it does not exist and updates it when
+// hasObjectChanged reports drift, and reports whether it created or updated the object.
+// fetched must be an empty object of the same type as desired. RoleBinding.RoleRef is
+// immutable, so a RoleBinding with a different roleRef is deleted and created again.
+func (r *Reconciler) createOrUpdateObject(desired, fetched client.Object, kind string) (bool, error) {
+	name := desired.GetName()
+	if desired.GetNamespace() != "" {
+		name = desired.GetNamespace() + "/" + name
+	}
+	exist, err := r.Exists(r.ctx, client.ObjectKeyFromObject(desired), fetched)
+	if err != nil {
+		return false, common.FromClientError(err, "failed to check %s %s resource already exists", name, kind)
+	}
+	if exist && roleBindingRefChanged(desired, fetched) {
+		if err := r.Delete(r.ctx, fetched); err != nil && !apierrors.IsNotFound(err) {
+			return false, common.FromClientError(err, "failed to delete %s %s to replace roleRef", name, kind)
+		}
+		exist = false
+	}
+	if !exist {
+		if err := r.Create(r.ctx, desired); err != nil {
+			return false, common.FromClientError(err, "failed to create %s %s resource", name, kind)
+		}
+		r.log.V(1).Info("created resource", "kind", kind, "name", name)
+		return true, nil
+	}
+	if !hasObjectChanged(desired, fetched) {
+		r.log.V(4).Info("resource already exists and is in expected state", "kind", kind, "name", name)
+		return false, nil
+	}
+	if err := r.UpdateWithRetry(r.ctx, desired); err != nil {
+		return false, common.FromClientError(err, "failed to update %s %s resource", name, kind)
+	}
+	r.log.V(1).Info("resource reconciled back to desired state", "kind", kind, "name", name)
+	return true, nil
+}
+
+// roleBindingRefChanged reports whether desired and fetched are RoleBindings with different
+// roleRefs. Other object types never report a change.
+func roleBindingRefChanged(desired, fetched client.Object) bool {
+	desiredBinding, ok := desired.(*rbacv1.RoleBinding)
+	if !ok {
+		return false
+	}
+	fetchedBinding, ok := fetched.(*rbacv1.RoleBinding)
+	return ok && rbacRoleBindingRefModified(desiredBinding, fetchedBinding)
+}
+
 func certificateSpecModified(desired, fetched *certmanagerv1.Certificate) bool {
 	return !reflect.DeepEqual(desired.Spec, fetched.Spec)
 }
@@ -379,7 +430,30 @@ func validateIstioCSRConfig(istiocsr *v1alpha1.IstioCSR) error {
 	if reflect.ValueOf(istiocsr.Spec.IstioCSRConfig.CertManager).IsZero() {
 		return fmt.Errorf("spec.istioCSRConfig.certManager config cannot be empty")
 	}
+	if _, err := dataPlaneNamespaceSelector(istiocsr); err != nil {
+		return err
+	}
 	return nil
+}
+
+// namespaceSelectorConfigured reports whether istioDataPlaneNamespaceSelector limits the
+// namespaces where the operand creates the istio-ca-root-cert ConfigMap. A blank value selects
+// every namespace, the same as an unset one.
+func namespaceSelectorConfigured(istiocsr *v1alpha1.IstioCSR) bool {
+	return strings.TrimSpace(istiocsr.Spec.IstioCSRConfig.IstioDataPlaneNamespaceSelector) != ""
+}
+
+// dataPlaneNamespaceSelector parses istioDataPlaneNamespaceSelector with the label selector
+// syntax the operand uses. It returns nil when the selector is not configured.
+func dataPlaneNamespaceSelector(istiocsr *v1alpha1.IstioCSR) (labels.Selector, error) {
+	if !namespaceSelectorConfigured(istiocsr) {
+		return nil, nil
+	}
+	selector, err := labels.Parse(istiocsr.Spec.IstioCSRConfig.IstioDataPlaneNamespaceSelector)
+	if err != nil {
+		return nil, fmt.Errorf("spec.istioCSRConfig.istioDataPlaneNamespaceSelector is not a valid label selector: %w", err)
+	}
+	return selector, nil
 }
 
 func (r *Reconciler) updateCondition(istiocsr *v1alpha1.IstioCSR, prependErr error) error {
