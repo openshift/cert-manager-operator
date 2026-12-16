@@ -17,7 +17,7 @@
 | Controller | Assert | Fake |
 |------------|--------|------|
 | CertManager | library-go `resourceapply` / expected generation / rollout | library-go fake clientset — **no** `FakeCtrlClient` |
-| IstioCSR | `CreateCallCount` / `UpdateWithRetryCallCount` | `fakes.FakeCtrlClient` — **not** `PatchCallCount` |
+| IstioCSR | `CreateCallCount` / `UpdateWithRetryCallCount` (the IstioCSR admission policy reconciler is SSA: `PatchCallCount` + `client.Apply`) | `fakes.FakeCtrlClient` — **not** `PatchCallCount` for the CR reconcile |
 | TrustManager | `PatchCallCount` with `client.Apply` + FieldOwner `trust-manager-controller` | `fakes.FakeCtrlClient` — **not** Update/Create |
 
 A TrustManager test asserting `UpdateCallCount` (or IstioCSR asserting `PatchCallCount`) is the wrong path even if green. Regenerate fakes with `make generate-fakes` after changing `CtrlClient` — never hand-edit `pkg/controller/common/fakes/`.
