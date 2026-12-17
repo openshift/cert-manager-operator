@@ -31,10 +31,19 @@ oc get validatingadmissionpolicy,validatingadmissionpolicybinding -l app.kuberne
 
 If automation or users without cluster-wide permissions, for example a GitOps controller, must
 create or update `IstioCSR` resources, disable the IstioCSR policy by setting the
-`DISABLE_ISTIOCSR_ADMISSION_POLICY` environment variable on the operator's subscription:
+`DISABLE_ISTIOCSR_ADMISSION_POLICY` environment variable in `spec.config.env` of the operator's
+subscription. Keep the entries that are already in the list: a merge patch that sets
+`spec.config.env` replaces the whole list and drops other variables, such as
+`OPERATOR_LOG_LEVEL`. For example, run
+`oc -n cert-manager-operator edit subscription <subscription_name>` and add or update only this
+entry:
 
-```bash
-oc -n cert-manager-operator patch subscription <subscription_name> --type='merge' -p '{"spec":{"config":{"env":[{"name":"DISABLE_ISTIOCSR_ADMISSION_POLICY","value":"true"}]}}}'
+```yaml
+spec:
+  config:
+    env:
+    - name: DISABLE_ISTIOCSR_ADMISSION_POLICY
+      value: "true"
 ```
 
 After the operator deployment rolls out, the operator removes the
@@ -66,3 +75,9 @@ watches ConfigMaps in all namespaces.
 
 An invalid selector sets the IstioCSR `Degraded` condition, and the operator leaves the
 existing access unchanged until the selector is fixed.
+
+Deleting an IstioCSR does not remove the istio-csr agent deployment, and it does not remove the
+namespace-scoped `cert-manager-istio-csr-configmap` Roles and RoleBindings either, so the agent
+that is still running keeps the access it needs. Remove those Roles and RoleBindings only after
+the agent no longer needs them. If an IstioCSR is created again, the operator reconciles the
+grants to match its selector.

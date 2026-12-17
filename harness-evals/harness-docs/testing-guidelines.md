@@ -54,7 +54,7 @@ Apply strategy differs **per controller stack** — assert the call that actuall
 | Controller | Stack | Apply call to assert | Fake |
 |------------|-------|----------------------|------|
 | `pkg/controller/certmanager` | library-go `resourceapply` | `resourceapply.ApplyDeployment`/equivalent return values and `ExpectedGeneration`/`forceRollout` diffs | plain `library-go` fake clientset (no counterfeiter) |
-| `pkg/controller/istiocsr` | ctrl-runtime, imperative | `Create` then `UpdateWithRetry` (see `services.go`, `deployments.go`) | `fakes.FakeCtrlClient` — assert `CreateCallCount`/`UpdateWithRetryCallCount`, **not** `PatchCallCount` |
+| `pkg/controller/istiocsr` | ctrl-runtime, imperative | `Create` then `UpdateWithRetry` (see `services.go`, `deployments.go`); admission policies and namespace-scoped grants use `Create`/`Update` after a direct read (`managed_objects.go`) | `fakes.FakeCtrlClient` — assert `CreateCallCount`/`UpdateWithRetryCallCount` or `UpdateCallCount` to match the path, **not** `PatchCallCount` |
 | `pkg/controller/trustmanager` | ctrl-runtime **SSA** | `Patch(ctx, obj, client.Apply, client.FieldOwner("trust-manager-controller"), client.ForceOwnership)` | `fakes.FakeCtrlClient` — assert `PatchCallCount`, **not** `Update`/`Create` |
 
 A TrustManager test asserting `UpdateCallCount` (or an IstioCSR test asserting `PatchCallCount`) is testing the wrong call path even if it happens to pass — verify against the controller's actual client method before trusting a green test.
