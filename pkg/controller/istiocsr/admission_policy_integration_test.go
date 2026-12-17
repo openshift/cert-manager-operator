@@ -151,16 +151,17 @@ func TestAdmissionPoliciesIntegration(t *testing.T) {
 	r := &Reconciler{}
 
 	t.Run("operator role can install the policies and the namespace-scoped grants", func(t *testing.T) {
-		for _, obj := range []client.Object{istioCSRWritePolicyObject(operatorUsername), istioCSRWritePolicyBindingObject()} {
-			require.NoError(t, operator.Patch(ctx, obj, client.Apply, client.FieldOwner(admissionPolicyFieldOwner), client.ForceOwnership))
-		}
+		require.NoError(t, operator.Create(ctx, istioCSRWritePolicyObject(operatorUsername)))
+		require.NoError(t, operator.Create(ctx, istioCSRWritePolicyBindingObject()))
 		require.NoError(t, operator.Create(ctx, configMapCreatePolicyObject(operandUsername, policyLabels)))
 		require.NoError(t, operator.Create(ctx, configMapCreatePolicyBindingObject(policyLabels)))
-		// The IstioCSR reconcile updates the ConfigMap policy and binding by name, which the
+		// The reconcilers read and update the policies and bindings by name, which the
 		// resourceNames-scoped operator rule must allow.
-		for _, obj := range []client.Object{&admissionregistrationv1.ValidatingAdmissionPolicy{}, &admissionregistrationv1.ValidatingAdmissionPolicyBinding{}} {
-			require.NoError(t, operator.Get(ctx, client.ObjectKey{Name: ConfigMapCreatePolicyName}, obj))
-			require.NoError(t, operator.Update(ctx, obj))
+		for _, name := range []string{IstioCSRWritePolicyName, ConfigMapCreatePolicyName} {
+			for _, obj := range []client.Object{&admissionregistrationv1.ValidatingAdmissionPolicy{}, &admissionregistrationv1.ValidatingAdmissionPolicyBinding{}} {
+				require.NoError(t, operator.Get(ctx, client.ObjectKey{Name: name}, obj))
+				require.NoError(t, operator.Update(ctx, obj))
+			}
 		}
 
 		clusterRole := r.getClusterRoleObject(integrationIstioCSRNamespace, controllerDefaultResourceLabels, true)
@@ -447,4 +448,36 @@ func TestAdmissionPolicyReconcilerIntegration(t *testing.T) {
 		current := &admissionregistrationv1.ValidatingAdmissionPolicy{}
 		return admin.Get(ctx, policyKey, current) == nil && !admissionPolicySpecModified(istioCSRWritePolicyObject(operatorUsername), current)
 	}, policyEnforcementTimeout, 250*time.Millisecond, "modified policy is restored")
+
+	// Entries added by another writer are removed and unrelated metadata is kept.
+	require.NoError(t, admin.Get(ctx, policyKey, policy))
+	policy.Spec.MatchConditions = append(policy.Spec.MatchConditions, admissionregistrationv1.MatchCondition{Name: "added-elsewhere", Expression: "true"})
+	policy.Annotations = map[string]string{"example.com/note": "kept"}
+	policy.Labels["example.com/extra"] = "kept"
+	require.NoError(t, admin.Update(ctx, policy))
+	binding := &admissionregistrationv1.ValidatingAdmissionPolicyBinding{}
+	require.NoError(t, admin.Get(ctx, policyKey, binding))
+	binding.Spec.MatchResources = &admissionregistrationv1.MatchResources{
+		NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"example.com/added": "true"}},
+	}
+	require.NoError(t, admin.Update(ctx, binding))
+
+	restored := &admissionregistrationv1.ValidatingAdmissionPolicy{}
+	restoredBinding := &admissionregistrationv1.ValidatingAdmissionPolicyBinding{}
+	require.Eventually(t, func() bool {
+		return admin.Get(ctx, policyKey, restored) == nil && admin.Get(ctx, policyKey, restoredBinding) == nil &&
+			!admissionPolicySpecModified(istioCSRWritePolicyObject(operatorUsername), restored) &&
+			!admissionPolicyBindingSpecModified(istioCSRWritePolicyBindingObject(), restoredBinding)
+	}, policyEnforcementTimeout, 250*time.Millisecond, "added match condition and binding match resources are removed")
+	assert.Equal(t, "kept", restored.Annotations["example.com/note"], "unrelated annotation is kept")
+	assert.Equal(t, "kept", restored.Labels["example.com/extra"], "unrelated label is kept")
+
+	// The restored objects compare equal after API server defaulting, so they are not updated again.
+	settledPolicyVersion, settledBindingVersion := restored.ResourceVersion, restoredBinding.ResourceVersion
+	require.Never(t, func() bool {
+		current := &admissionregistrationv1.ValidatingAdmissionPolicy{}
+		currentBinding := &admissionregistrationv1.ValidatingAdmissionPolicyBinding{}
+		return admin.Get(ctx, policyKey, current) == nil && admin.Get(ctx, policyKey, currentBinding) == nil &&
+			(current.ResourceVersion != settledPolicyVersion || currentBinding.ResourceVersion != settledBindingVersion)
+	}, 3*time.Second, 250*time.Millisecond, "restored policy and binding stay unchanged")
 }
