@@ -17,12 +17,25 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/util/retry"
+	"sigs.k8s.io/yaml"
 
 	v1alpha1 "github.com/openshift/cert-manager-operator/api/operator/v1alpha1"
 	"github.com/openshift/cert-manager-operator/pkg/controller/istiocsr"
+	certmanoperatorclient "github.com/openshift/cert-manager-operator/pkg/operator/clientset/versioned"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+)
+
+const (
+	// istioCSRNonAdminUser is a synthetic user name used only through impersonation.
+	istioCSRNonAdminUser = "e2e-istiocsr-namespace-editor"
+
+	// testCAInjectionLabel is the namespace label used by the istioDataPlaneNamespaceSelector tests.
+	testCAInjectionLabel = "cert-manager.io/test-ca-injection"
+
+	istioCSRResourceName    = "default"
+	istioCSRGRPCServiceName = "cert-manager-istio-csr"
 )
 
 // skipUnlessAdmissionPolicyAPIServed skips the spec when the cluster does not serve both
@@ -62,6 +75,34 @@ func serviceAccountUsername(namespace, name string) string {
 
 func serviceAccountGroups(namespace string) []string {
 	return []string{"system:serviceaccounts", "system:serviceaccounts:" + namespace, "system:authenticated"}
+}
+
+// istioCSRObjectForNS renders the IstioCSR test manifest into a typed object.
+func istioCSRObjectForNS(namespace string, overrides IstioCSRConfig) (*v1alpha1.IstioCSR, error) {
+	raw, err := AssetFunc(testassets.ReadFile).WithTemplateValues(istioCSRConfigForNS(namespace, overrides))(istioCSROperandManifest)
+	if err != nil {
+		return nil, err
+	}
+	obj := &v1alpha1.IstioCSR{}
+	if err := yaml.Unmarshal(raw, obj); err != nil {
+		return nil, err
+	}
+	return obj, nil
+}
+
+// dryRunCreateIstioCSRAs submits a server-side dry-run IstioCSR create as the given identity.
+// The returned error is the API response, so callers can inspect the admission decision.
+func dryRunCreateIstioCSRAs(ctx context.Context, namespace, username string, groups ...string) error {
+	client, err := certmanoperatorclient.NewForConfig(impersonatedConfig(username, groups...))
+	if err != nil {
+		return fmt.Errorf("creating client impersonating %s: %w", username, err)
+	}
+	obj, err := istioCSRObjectForNS(namespace, IstioCSRConfig{})
+	if err != nil {
+		return fmt.Errorf("rendering IstioCSR manifest: %w", err)
+	}
+	_, err = client.OperatorV1alpha1().IstioCSRs(namespace).Create(ctx, obj, metav1.CreateOptions{DryRun: []string{metav1.DryRunAll}})
+	return err
 }
 
 // dryRunCreateConfigMapAs submits a server-side dry-run ConfigMap create as the given identity.

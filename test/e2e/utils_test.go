@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"log"
 	"math/rand"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -508,22 +510,122 @@ func getCertManagerOperatorSubscription(ctx context.Context, loader library.Dyna
 	return subName, nil
 }
 
+// getSubscriptionEnvVar returns the value of an env var from the Subscription's spec.config.env,
+// or "" if the name is not present. valueFrom entries are treated as absent (empty string).
+func getSubscriptionEnvVar(ctx context.Context, loader library.DynamicResourceLoader, envName string) (string, error) {
+	subName, err := getCertManagerOperatorSubscription(ctx, loader)
+	if err != nil {
+		return "", err
+	}
+
+	subscriptionClient := loader.DynamicClient.Resource(subscriptionSchema).Namespace("cert-manager-operator")
+	sub, err := subscriptionClient.Get(ctx, subName, metav1.GetOptions{})
+	if err != nil {
+		return "", err
+	}
+
+	config, ok := sub.Object["spec"].(map[string]interface{})["config"].(map[string]interface{})
+	if !ok {
+		return "", nil
+	}
+	envList, ok := config["env"].([]interface{})
+	if !ok {
+		return "", nil
+	}
+	for _, envItem := range envList {
+		envMap, ok := envItem.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		name, ok := envMap["name"].(string)
+		if !ok || name != envName {
+			continue
+		}
+		if v, ok := envMap["value"].(string); ok {
+			return v, nil
+		}
+		return "", nil
+	}
+	return "", nil
+}
+
+// certManagerOperatorSubscriptionInstalled reports whether a Subscription exists in the
+// operator namespace (used to decide whether Subscription-driven opt-out specs can run).
+func certManagerOperatorSubscriptionInstalled(ctx context.Context, loader library.DynamicResourceLoader) (bool, error) {
+	subscriptionClient := loader.DynamicClient.Resource(subscriptionSchema).Namespace("cert-manager-operator")
+	subs, err := subscriptionClient.List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return false, err
+	}
+	return len(subs.Items) > 0, nil
+}
+
+// operatorDeploymentManagedByOLM reports whether the in-cluster operator Deployment is
+// running (replicas > 0). local-run scales it to 0, so Subscription env changes cannot roll out.
+func operatorDeploymentManagedByOLM(ctx context.Context) (bool, error) {
+	deployment, err := k8sClientSet.AppsV1().Deployments(operatorNamespace).Get(ctx, operatorDeploymentName, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	desired := int32(1)
+	if deployment.Spec.Replicas != nil {
+		desired = *deployment.Spec.Replicas
+	}
+	return desired > 0, nil
+}
+
 // patchSubscriptionWithEnvVars uses the k8s dynamic client to patch the only Subscription object
-// in the cert-manager-operator namespace, inject specified env vars into spec.config.env
+// in the cert-manager-operator namespace, merging the given env vars into spec.config.env.
+// An empty value removes that env var while preserving unrelated entries.
 func patchSubscriptionWithEnvVars(ctx context.Context, loader library.DynamicResourceLoader, envVars map[string]string) error {
 	subName, err := getCertManagerOperatorSubscription(ctx, loader)
 	if err != nil {
 		return err
 	}
 
-	env := make([]interface{}, len(envVars))
-	i := 0
-	for k, v := range envVars {
-		env[i] = map[string]interface{}{
-			"name":  k,
-			"value": v,
+	subscriptionClient := loader.DynamicClient.Resource(subscriptionSchema).Namespace("cert-manager-operator")
+
+	sub, err := subscriptionClient.Get(ctx, subName, metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
+
+	existingEnvItems := make(map[string]interface{})
+	if config, ok := sub.Object["spec"].(map[string]interface{})["config"].(map[string]interface{}); ok {
+		if envList, ok := config["env"].([]interface{}); ok {
+			for _, envItem := range envList {
+				if envMap, ok := envItem.(map[string]interface{}); ok {
+					if name, ok := envMap["name"].(string); ok {
+						existingEnvItems[name] = envMap
+					}
+				}
+			}
 		}
-		i++
+	}
+
+	for k, v := range envVars {
+		if v == "" {
+			delete(existingEnvItems, k)
+		} else {
+			existingEnvItems[k] = map[string]interface{}{
+				"name":  k,
+				"value": v,
+			}
+		}
+	}
+
+	keys := make([]string, 0, len(existingEnvItems))
+	for k := range existingEnvItems {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	env := make([]interface{}, 0, len(keys))
+	for _, k := range keys {
+		env = append(env, existingEnvItems[k])
 	}
 
 	patch := map[string]interface{}{
@@ -538,9 +640,104 @@ func patchSubscriptionWithEnvVars(ctx context.Context, loader library.DynamicRes
 		return err
 	}
 
-	subscriptionClient := loader.DynamicClient.Resource(subscriptionSchema).Namespace("cert-manager-operator")
 	_, err = subscriptionClient.Patch(ctx, subName, types.MergePatchType, payload, metav1.PatchOptions{})
 	return err
+}
+
+// isDeploymentRolledOut checks if a deployment has completed its rollout.
+func isDeploymentRolledOut(deployment *appsv1.Deployment) bool {
+	desired := int32(1)
+	if deployment.Spec.Replicas != nil {
+		desired = *deployment.Spec.Replicas
+	}
+
+	return deployment.Generation == deployment.Status.ObservedGeneration &&
+		deployment.Status.UpdatedReplicas == desired &&
+		deployment.Status.AvailableReplicas == desired &&
+		deployment.Status.Replicas == desired
+}
+
+// isRetriableAPIError reports whether err is a transient API or transport failure
+// that wait loops should retry.
+func isRetriableAPIError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if apierrors.IsTimeout(err) ||
+		apierrors.IsServerTimeout(err) ||
+		apierrors.IsTooManyRequests(err) ||
+		apierrors.IsServiceUnavailable(err) ||
+		apierrors.IsInternalError(err) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"connection reset",
+		"connection refused",
+		"http2: client connection lost",
+		"unexpected eof",
+		"tls: handshake timeout",
+		"i/o timeout",
+		// client-go QPS/burst can surface this near the end of a poll window when
+		// Wait(n=1) cannot finish before the request context deadline.
+		"client rate limiter",
+		"would exceed context deadline",
+	} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+// waitForDeploymentConditionAndRollout waits for a deployment to satisfy a custom condition
+// and for the rollout to complete. If condition is nil, only rollout completion is checked.
+func waitForDeploymentConditionAndRollout(ctx context.Context, namespace, deploymentName string, condition func(*appsv1.Deployment) bool, timeout time.Duration) error {
+	return wait.PollUntilContextTimeout(ctx, 5*time.Second, timeout, true, func(ctx context.Context) (bool, error) {
+		deployment, err := k8sClientSet.AppsV1().Deployments(namespace).Get(ctx, deploymentName, metav1.GetOptions{})
+		if err != nil {
+			if apierrors.IsNotFound(err) || isRetriableAPIError(err) {
+				return false, nil
+			}
+			return false, err
+		}
+
+		if condition != nil && !condition(deployment) {
+			return false, nil
+		}
+
+		return isDeploymentRolledOut(deployment), nil
+	})
+}
+
+// waitForDeploymentEnvVarAndRollout waits for a deployment to have a specific
+// environment variable set and for the rollout to complete.
+func waitForDeploymentEnvVarAndRollout(ctx context.Context, namespace, deploymentName, envName, envValue string, timeout time.Duration) error {
+	return waitForDeploymentConditionAndRollout(ctx, namespace, deploymentName, func(deployment *appsv1.Deployment) bool {
+		for _, container := range deployment.Spec.Template.Spec.Containers {
+			for _, env := range container.Env {
+				if env.Name == envName && env.Value == envValue {
+					return true
+				}
+			}
+		}
+		return false
+	}, timeout)
+}
+
+// waitForDeploymentEnvVarRemovedAndRollout waits until no container sets envName to a non-empty
+// value and the rollout has completed.
+func waitForDeploymentEnvVarRemovedAndRollout(ctx context.Context, namespace, deploymentName, envName string, timeout time.Duration) error {
+	return waitForDeploymentConditionAndRollout(ctx, namespace, deploymentName, func(deployment *appsv1.Deployment) bool {
+		for _, container := range deployment.Spec.Template.Spec.Containers {
+			for _, env := range container.Env {
+				if env.Name == envName && env.Value != "" {
+					return false
+				}
+			}
+		}
+		return true
+	}, timeout)
 }
 
 // waitForCertificateReadiness polls the status of the Certificate object and returns non-nil error
@@ -698,7 +895,11 @@ func pollTillIstioCSRAvailable(ctx context.Context, loader library.DynamicResour
 		}
 
 		// Check if required fields are populated
-		if library.IsEmptyString(istioCSRStatus.IstioCSRGRPCEndpoint) || library.IsEmptyString(istioCSRStatus.ClusterRoleBinding) || library.IsEmptyString(istioCSRStatus.IstioCSRImage) || library.IsEmptyString(istioCSRStatus.ServiceAccount) {
+		if library.IsEmptyString(istioCSRStatus.IstioCSRGRPCEndpoint) ||
+			library.IsEmptyString(istioCSRStatus.ClusterRole) ||
+			library.IsEmptyString(istioCSRStatus.ClusterRoleBinding) ||
+			library.IsEmptyString(istioCSRStatus.IstioCSRImage) ||
+			library.IsEmptyString(istioCSRStatus.ServiceAccount) {
 			return false, nil
 		}
 
@@ -762,5 +963,48 @@ func pollTillDeploymentAvailable(ctx context.Context, clientSet *kubernetes.Clie
 			deployment.Status.UpdatedReplicas, *deployment.Spec.Replicas)
 	}
 
+	return err
+}
+
+// pollTillConfigMapAvailable poll the configmap object and returns non-nil error
+// once the configmap is available, otherwise should return a time-out error
+func pollTillConfigMapAvailable(ctx context.Context, clientset kubernetes.Interface, namespace, configMapName string) error {
+	return wait.PollUntilContextTimeout(ctx, slowPollInterval, highTimeout, true, func(pollCtx context.Context) (bool, error) {
+		_, err := clientset.CoreV1().ConfigMaps(namespace).Get(pollCtx, configMapName, metav1.GetOptions{})
+		if err != nil {
+			if apierrors.IsNotFound(err) || isRetriableAPIError(err) {
+				return false, nil
+			}
+			return false, err
+		}
+		return true, nil
+	})
+}
+
+// pollTillConfigMapRemains poll to ensure a configmap does NOT exist for a specified duration.
+// Returns nil if the configmap consistently does not exist.
+func pollTillConfigMapRemains(ctx context.Context, clientset kubernetes.Interface, namespace, configMapName string, duration time.Duration) error {
+	observedAbsent := false
+	err := wait.PollUntilContextTimeout(ctx, fastPollInterval, duration, true, func(pollCtx context.Context) (bool, error) {
+		_, err := clientset.CoreV1().ConfigMaps(namespace).Get(pollCtx, configMapName, metav1.GetOptions{})
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				observedAbsent = true
+				return false, nil
+			}
+			if isRetriableAPIError(err) {
+				return false, nil
+			}
+			return false, err
+		}
+		return false, fmt.Errorf("configmap %s/%s should not exist but was found", namespace, configMapName)
+	})
+
+	if wait.Interrupted(err) {
+		if !observedAbsent {
+			return fmt.Errorf("configmap %s/%s absence was not observed before the poll ended", namespace, configMapName)
+		}
+		return nil
+	}
 	return err
 }
