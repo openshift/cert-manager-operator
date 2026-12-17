@@ -40,8 +40,10 @@ type rbacFakeState struct {
 	// existing maps "<kind>:<namespace>/<name>" to the object Exists reports.
 	existing map[string]client.Object
 	listErr  error
-	// createErrs and deleteErrs map "<kind>:<namespace>/<name>" to the error returned for it.
+	// createErrs, updateErrs and deleteErrs map "<kind>:<namespace>/<name>" to the error
+	// returned for it.
 	createErrs map[string]error
+	updateErrs map[string]error
 	deleteErrs map[string]error
 
 	calls   []string
@@ -118,18 +120,31 @@ func (s *rbacFakeState) install(m *fakes.FakeCtrlClient) {
 		return true, nil
 	})
 	m.CreateCalls(func(_ context.Context, obj client.Object, _ ...client.CreateOption) error {
-		if err := s.createErrs[objectRef(obj)]; err != nil {
+		ref := objectRef(obj)
+		if err := s.createErrs[ref]; err != nil {
 			return err
 		}
-		s.calls = append(s.calls, "create "+objectRef(obj))
-		s.created[objectRef(obj)] = obj
+		// Like the API server, assign a name to objects created with generateName. Calls are
+		// recorded under the generateName key so ordering assertions stay stable.
+		if obj.GetName() == "" && obj.GetGenerateName() != "" {
+			obj.SetName(obj.GetGenerateName() + strings.ToLower(objectKind(obj)))
+		}
+		s.calls = append(s.calls, "create "+ref)
+		s.created[ref] = obj
 		return nil
 	})
-	m.UpdateWithRetryCalls(func(_ context.Context, obj client.Object, _ ...client.UpdateOption) error {
+	recordUpdate := func(_ context.Context, obj client.Object, _ ...client.UpdateOption) error {
+		if err := s.updateErrs[objectRef(obj)]; err != nil {
+			return err
+		}
 		s.calls = append(s.calls, "update "+objectRef(obj))
 		s.updated[objectRef(obj)] = obj
 		return nil
-	})
+	}
+	// The ClusterRole path updates with UpdateWithRetry; managed namespaced objects are updated
+	// with Update after a direct read.
+	m.UpdateWithRetryCalls(recordUpdate)
+	m.UpdateCalls(recordUpdate)
 	m.DeleteCalls(func(_ context.Context, obj client.Object, _ ...client.DeleteOption) error {
 		if err := s.deleteErrs[objectRef(obj)]; err != nil {
 			return err
@@ -269,6 +284,7 @@ func TestCreateOrApplyRBACResourceNamespaceScopedConfigMaps(t *testing.T) {
 	grantRole := func(ns string) string { return "Role:" + ns + "/" + NamespacedConfigMapRBACName }
 	grantBinding := func(ns string) string { return "RoleBinding:" + ns + "/" + NamespacedConfigMapRBACName }
 	clusterRole := "ClusterRole:/cert-manager-istio-csr-"
+	clusterRoleBinding := "ClusterRoleBinding:/cert-manager-istio-csr-"
 
 	terminating := testNamespace("ns-terminating", map[string]string{testSelectorLabel: "enabled"})
 	terminating.Status.Phase = corev1.NamespaceTerminating
@@ -285,6 +301,7 @@ func TestCreateOrApplyRBACResourceNamespaceScopedConfigMaps(t *testing.T) {
 		clusterRole       *rbacv1.ClusterRole
 		state             func() *rbacFakeState
 		wantErr           string
+		wantErrAlso       string
 		wantIrrecoverable bool
 		postAssert        func(*testing.T, *rbacFakeState, []string)
 	}{
@@ -455,11 +472,17 @@ func TestCreateOrApplyRBACResourceNamespaceScopedConfigMaps(t *testing.T) {
 			},
 			postAssert: func(t *testing.T, s *rbacFakeState, _ []string) {
 				clusterRoleCreate := s.callIndex(t, "create "+clusterRole)
+				clusterRoleBindingCreate := s.callIndex(t, "create "+clusterRoleBinding)
 				bindingDelete := s.callIndex(t, "delete "+grantBinding("ns-enabled"))
 				roleDelete := s.callIndex(t, "delete "+grantRole("ns-enabled"))
 				assert.Less(t, clusterRoleCreate, bindingDelete)
+				assert.Less(t, clusterRoleBindingCreate, bindingDelete, "the cluster-wide binding must exist before the namespaced grant is removed")
 				assert.Less(t, bindingDelete, roleDelete)
-				assert.Equal(t, bindataClusterRoleRules(t), s.created[clusterRole].(*rbacv1.ClusterRole).Rules)
+				createdRole := s.created[clusterRole].(*rbacv1.ClusterRole)
+				assert.Equal(t, bindataClusterRoleRules(t), createdRole.Rules)
+				require.NotEmpty(t, createdRole.GetName())
+				assert.Equal(t, createdRole.GetName(), s.created[clusterRoleBinding].(*rbacv1.ClusterRoleBinding).RoleRef.Name,
+					"the cluster-wide binding must reference the generated ClusterRole name")
 				for _, call := range s.calls {
 					if strings.HasPrefix(call, "delete ") {
 						assert.Contains(t, call, NamespacedConfigMapRBACName, "only namespace-scoped configmap grants may be deleted")
@@ -532,9 +555,13 @@ func TestCreateOrApplyRBACResourceNamespaceScopedConfigMaps(t *testing.T) {
 			},
 			postAssert: func(t *testing.T, s *rbacFakeState, _ []string) {
 				clusterRoleUpdate := s.callIndex(t, "update ClusterRole:/"+testExistingClusterRoleName)
-				assert.Less(t, clusterRoleUpdate, s.callIndex(t, "delete "+grantBinding("ns-enabled")))
+				bindingDelete := s.callIndex(t, "delete "+grantBinding("ns-enabled"))
+				assert.Less(t, clusterRoleUpdate, bindingDelete)
 				assert.Less(t, clusterRoleUpdate, s.callIndex(t, "delete "+grantRole("ns-enabled")))
+				assert.Less(t, s.callIndex(t, "create "+clusterRoleBinding), bindingDelete,
+					"the cluster-wide binding must exist before the namespaced grant is removed")
 				assert.Equal(t, bindataClusterRoleRules(t), s.updated["ClusterRole:/"+testExistingClusterRoleName].(*rbacv1.ClusterRole).Rules)
+				assert.Equal(t, testExistingClusterRoleName, s.created[clusterRoleBinding].(*rbacv1.ClusterRoleBinding).RoleRef.Name)
 			},
 		},
 		{
@@ -652,6 +679,95 @@ func TestCreateOrApplyRBACResourceNamespaceScopedConfigMaps(t *testing.T) {
 			},
 		},
 		{
+			name:     "grant failure in a newly selected namespace still removes grants that are no longer selected",
+			selector: testSelectorLabel + "=enabled",
+			state: func() *rbacFakeState {
+				staleRole, staleBinding := testNamespacedGrants("ns-disabled", testIstioCSRNamespace)
+				return &rbacFakeState{
+					namespaces:   defaultNamespaces,
+					roles:        []rbacv1.Role{staleRole},
+					roleBindings: []rbacv1.RoleBinding{staleBinding},
+					createErrs:   map[string]error{grantRole("ns-enabled"): errTestClient},
+				}
+			},
+			wantErr: "failed to create ns-enabled/cert-manager-istio-csr-configmap role resource: test client error",
+			postAssert: func(t *testing.T, s *rbacFakeState, _ []string) {
+				assert.Less(t, s.callIndex(t, "delete "+grantBinding("ns-disabled")), s.callIndex(t, "delete "+grantRole("ns-disabled")))
+				for _, call := range s.calls {
+					assert.NotContains(t, call, "ClusterRole", "the ClusterRole must not change while a selected namespace lacks its grant")
+				}
+			},
+		},
+		{
+			name:     "grant and stale cleanup failures are both reported",
+			selector: testSelectorLabel + "=enabled",
+			state: func() *rbacFakeState {
+				staleRole, staleBinding := testNamespacedGrants("ns-disabled", testIstioCSRNamespace)
+				return &rbacFakeState{
+					namespaces:   defaultNamespaces,
+					roles:        []rbacv1.Role{staleRole},
+					roleBindings: []rbacv1.RoleBinding{staleBinding},
+					createErrs:   map[string]error{grantRole("ns-enabled"): errTestClient},
+					deleteErrs:   map[string]error{grantBinding("ns-disabled"): fmt.Errorf("delete refused")},
+				}
+			},
+			wantErr:     "failed to create ns-enabled/cert-manager-istio-csr-configmap role resource: test client error",
+			wantErrAlso: "failed to delete stale namespace-scoped configmap rolebinding ns-disabled/cert-manager-istio-csr-configmap: delete refused",
+			postAssert: func(t *testing.T, s *rbacFakeState, _ []string) {
+				for _, call := range s.calls {
+					assert.NotContains(t, call, "ClusterRole")
+				}
+			},
+		},
+		{
+			name:     "selected namespace whose grant update fails keeps its existing grant",
+			selector: testSelectorLabel + "=enabled",
+			state: func() *rbacFakeState {
+				role, binding := testNamespacedGrants("ns-enabled", testIstioCSRNamespace)
+				role.Rules = nil
+				return &rbacFakeState{
+					namespaces:   defaultNamespaces,
+					roles:        []rbacv1.Role{role},
+					roleBindings: []rbacv1.RoleBinding{binding},
+					existing: map[string]client.Object{
+						grantRole("ns-enabled"):    &role,
+						grantBinding("ns-enabled"): &binding,
+					},
+					updateErrs: map[string]error{grantRole("ns-enabled"): errTestClient},
+				}
+			},
+			wantErr: "failed to update ns-enabled/cert-manager-istio-csr-configmap role resource",
+			postAssert: func(t *testing.T, s *rbacFakeState, _ []string) {
+				assert.NotContains(t, s.calls, "delete "+grantRole("ns-enabled"))
+				assert.NotContains(t, s.calls, "delete "+grantBinding("ns-enabled"))
+				for _, call := range s.calls {
+					assert.NotContains(t, call, "ClusterRole")
+				}
+			},
+		},
+		{
+			name:     "a failed stale delete does not stop cleanup in other namespaces",
+			selector: testSelectorLabel + "=enabled",
+			state: func() *rbacFakeState {
+				firstRole, firstBinding := testNamespacedGrants("ns-disabled", testIstioCSRNamespace)
+				secondRole, secondBinding := testNamespacedGrants("ns-unlabeled", testIstioCSRNamespace)
+				return &rbacFakeState{
+					namespaces:   defaultNamespaces,
+					roles:        []rbacv1.Role{firstRole, secondRole},
+					roleBindings: []rbacv1.RoleBinding{firstBinding, secondBinding},
+					deleteErrs:   map[string]error{grantBinding("ns-disabled"): errTestClient},
+				}
+			},
+			wantErr: "failed to delete stale namespace-scoped configmap rolebinding ns-disabled/cert-manager-istio-csr-configmap: test client error",
+			postAssert: func(t *testing.T, s *rbacFakeState, _ []string) {
+				assert.Less(t, s.callIndex(t, "delete "+grantBinding("ns-unlabeled")), s.callIndex(t, "delete "+grantRole("ns-unlabeled")))
+				assert.NotContains(t, s.calls, "delete "+grantRole("ns-disabled"), "a Role is deleted only after its RoleBinding")
+				for _, call := range s.calls {
+					assert.NotContains(t, call, "ClusterRole")
+				}
+			},
+		},
+		{
 			name:     "stale grant delete error is returned",
 			selector: testSelectorLabel + "=enabled",
 			state: func() *rbacFakeState {
@@ -685,6 +801,9 @@ func TestCreateOrApplyRBACResourceNamespaceScopedConfigMaps(t *testing.T) {
 			if tt.wantErr != "" {
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), tt.wantErr)
+				if tt.wantErrAlso != "" {
+					assert.Contains(t, err.Error(), tt.wantErrAlso)
+				}
 				assert.Equal(t, tt.wantIrrecoverable, common.IsIrrecoverableError(err))
 			} else {
 				require.NoError(t, err)

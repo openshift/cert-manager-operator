@@ -32,10 +32,6 @@ const (
 	// spec.config.env. It does not affect the ConfigMap create policy.
 	DisableIstioCSRWritePolicyEnvVarName = "DISABLE_ISTIOCSR_ADMISSION_POLICY"
 
-	// admissionPolicyFieldOwner is the field manager used when applying the IstioCSR
-	// create/update admission policy with Server-Side Apply.
-	admissionPolicyFieldOwner = AdmissionPolicyControllerName
-
 	validatingAdmissionPolicyKind        = "validatingadmissionpolicy"
 	validatingAdmissionPolicyBindingKind = "validatingadmissionpolicybinding"
 )

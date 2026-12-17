@@ -172,7 +172,7 @@ func TestCreateOrApplyConfigMapCreatePolicy(t *testing.T) {
 				binding, ok := obj.(*admissionregistrationv1.ValidatingAdmissionPolicyBinding)
 				require.True(t, ok, "second create must be the binding, got %T", obj)
 				assert.Equal(t, ConfigMapCreatePolicyName, binding.Spec.PolicyName)
-				assert.Zero(t, m.UpdateWithRetryCallCount())
+				assert.Zero(t, m.UpdateCallCount())
 			},
 		},
 		{
@@ -190,7 +190,7 @@ func TestCreateOrApplyConfigMapCreatePolicy(t *testing.T) {
 			},
 			postAssert: func(t *testing.T, m *fakes.FakeCtrlClient) {
 				assert.Zero(t, m.CreateCallCount())
-				assert.Zero(t, m.UpdateWithRetryCallCount())
+				assert.Zero(t, m.UpdateCallCount())
 			},
 		},
 		{
@@ -209,8 +209,8 @@ func TestCreateOrApplyConfigMapCreatePolicy(t *testing.T) {
 				})
 			},
 			postAssert: func(t *testing.T, m *fakes.FakeCtrlClient) {
-				require.Equal(t, 2, m.UpdateWithRetryCallCount())
-				_, obj, _ := m.UpdateWithRetryArgsForCall(0)
+				require.Equal(t, 2, m.UpdateCallCount())
+				_, obj, _ := m.UpdateArgsForCall(0)
 				policy, ok := obj.(*admissionregistrationv1.ValidatingAdmissionPolicy)
 				require.True(t, ok)
 				assert.Contains(t, policy.Spec.MatchConditions[0].Expression, wantUsername)
@@ -257,7 +257,7 @@ func TestCreateOrApplyConfigMapCreatePolicy(t *testing.T) {
 					}
 					return true, nil
 				})
-				m.UpdateWithRetryReturns(errTestClient)
+				m.UpdateReturns(errTestClient)
 			},
 			wantErr: "failed to update cert-manager-istio-csr-configmap-create validatingadmissionpolicybinding resource: test client error",
 		},
@@ -270,7 +270,7 @@ func TestCreateOrApplyConfigMapCreatePolicy(t *testing.T) {
 					}
 					return true, nil
 				})
-				m.UpdateWithRetryReturns(errTestClient)
+				m.UpdateReturns(errTestClient)
 			},
 			wantErr: "failed to update cert-manager-istio-csr-configmap-create validatingadmissionpolicy resource: test client error",
 		},

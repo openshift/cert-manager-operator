@@ -61,6 +61,8 @@ type Reconciler struct {
 	tlsConfig     TLSConfig
 	// admissionPolicy holds the admission policy settings resolved at operator startup.
 	admissionPolicy AdmissionPolicyConfig
+	// apiReader reads objects directly from the API server, bypassing the label-filtered cache.
+	apiReader objectReader
 }
 
 // +kubebuilder:rbac:groups=operator.openshift.io,resources=istiocsrs,verbs=get;list;watch;update;patch
@@ -68,7 +70,7 @@ type Reconciler struct {
 // +kubebuilder:rbac:groups=operator.openshift.io,resources=istiocsrs/finalizers,verbs=update
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=admissionregistration.k8s.io,resources=validatingadmissionpolicies;validatingadmissionpolicybindings,verbs=create;list;watch
-// +kubebuilder:rbac:groups=admissionregistration.k8s.io,resources=validatingadmissionpolicies;validatingadmissionpolicybindings,resourceNames=cert-manager-istiocsr-cluster-admin-writes;cert-manager-istio-csr-configmap-create,verbs=get;update;patch;delete
+// +kubebuilder:rbac:groups=admissionregistration.k8s.io,resources=validatingadmissionpolicies;validatingadmissionpolicybindings,resourceNames=cert-manager-istiocsr-cluster-admin-writes;cert-manager-istio-csr-configmap-create,verbs=get;update;delete
 
 // New returns a new Reconciler instance with the given TLS and admission policy configuration.
 // Both are resolved once at controller startup; subsequent changes to the cluster TLS profile
@@ -87,6 +89,7 @@ func New(mgr ctrl.Manager, tlsConfig TLSConfig, admissionPolicy AdmissionPolicyC
 		scheme:          mgr.GetScheme(),
 		tlsConfig:       tlsConfig,
 		admissionPolicy: admissionPolicy,
+		apiReader:       mgr.GetAPIReader(),
 	}, nil
 }
 
