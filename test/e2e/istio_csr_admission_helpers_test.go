@@ -152,11 +152,33 @@ func bothExist(firstErr, secondErr error) (bool, error) {
 	return firstErr == nil && secondErr == nil, nil
 }
 
+// bothAbsent reports whether two Get calls both returned NotFound. Any other error is returned,
+// so a removal check cannot pass when only one object is gone or a read fails.
+func bothAbsent(firstErr, secondErr error) (bool, error) {
+	for _, err := range []error{firstErr, secondErr} {
+		if err != nil && !apierrors.IsNotFound(err) {
+			return false, err
+		}
+	}
+	return apierrors.IsNotFound(firstErr) && apierrors.IsNotFound(secondErr), nil
+}
+
+// getConfigMapRBAC returns the Get errors for the namespace-scoped ConfigMap Role and RoleBinding.
+func getConfigMapRBAC(ctx context.Context, clientset kubernetes.Interface, namespace string) (roleErr, bindingErr error) {
+	_, roleErr = clientset.RbacV1().Roles(namespace).Get(ctx, istiocsr.NamespacedConfigMapRBACName, metav1.GetOptions{})
+	_, bindingErr = clientset.RbacV1().RoleBindings(namespace).Get(ctx, istiocsr.NamespacedConfigMapRBACName, metav1.GetOptions{})
+	return roleErr, bindingErr
+}
+
 // configMapRBACExists reports whether the namespace-scoped ConfigMap Role and RoleBinding exist.
 func configMapRBACExists(ctx context.Context, clientset kubernetes.Interface, namespace string) (bool, error) {
-	_, roleErr := clientset.RbacV1().Roles(namespace).Get(ctx, istiocsr.NamespacedConfigMapRBACName, metav1.GetOptions{})
-	_, bindingErr := clientset.RbacV1().RoleBindings(namespace).Get(ctx, istiocsr.NamespacedConfigMapRBACName, metav1.GetOptions{})
-	return bothExist(roleErr, bindingErr)
+	return bothExist(getConfigMapRBAC(ctx, clientset, namespace))
+}
+
+// configMapRBACAbsent reports whether the namespace-scoped ConfigMap Role and RoleBinding are
+// both absent.
+func configMapRBACAbsent(ctx context.Context, clientset kubernetes.Interface, namespace string) (bool, error) {
+	return bothAbsent(getConfigMapRBAC(ctx, clientset, namespace))
 }
 
 // setNamespaceLabel sets (or, with an empty value, removes) a label on a namespace, retrying on
@@ -199,7 +221,17 @@ func clusterRoleGrantsConfigMapVerb(ctx context.Context, clientset kubernetes.In
 // istioCSRWritePolicyInstalled reports whether the operator-managed IstioCSR write policy and
 // binding both exist.
 func istioCSRWritePolicyInstalled(ctx context.Context, clientset kubernetes.Interface) (bool, error) {
-	_, policyErr := clientset.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(ctx, istiocsr.IstioCSRWritePolicyName, metav1.GetOptions{})
-	_, bindingErr := clientset.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Get(ctx, istiocsr.IstioCSRWritePolicyName, metav1.GetOptions{})
-	return bothExist(policyErr, bindingErr)
+	return bothExist(getIstioCSRWritePolicy(ctx, clientset))
+}
+
+// istioCSRWritePolicyAbsent reports whether the IstioCSR write policy and binding are both absent.
+func istioCSRWritePolicyAbsent(ctx context.Context, clientset kubernetes.Interface) (bool, error) {
+	return bothAbsent(getIstioCSRWritePolicy(ctx, clientset))
+}
+
+// getIstioCSRWritePolicy returns the Get errors for the IstioCSR write policy and binding.
+func getIstioCSRWritePolicy(ctx context.Context, clientset kubernetes.Interface) (policyErr, bindingErr error) {
+	_, policyErr = clientset.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(ctx, istiocsr.IstioCSRWritePolicyName, metav1.GetOptions{})
+	_, bindingErr = clientset.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Get(ctx, istiocsr.IstioCSRWritePolicyName, metav1.GetOptions{})
+	return policyErr, bindingErr
 }
