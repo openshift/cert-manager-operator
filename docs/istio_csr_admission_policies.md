@@ -1,0 +1,68 @@
+# IstioCSR admission policies and ConfigMap access
+
+When the IstioCSR feature is enabled, the operator restricts who can create and update
+`IstioCSR` resources, limits the ConfigMaps the istio-csr agent can create, and scopes the
+agent's ConfigMap write access to the namespaces it serves.
+
+## Admission policies
+
+The operator installs the policies below only when the cluster serves
+`validatingadmissionpolicies` and `validatingadmissionpolicybindings` in
+`admissionregistration.k8s.io/v1`. On a cluster without that API, the operator logs that the
+policies are not installed and continues.
+
+| Policy and binding name | Effect |
+|---|---|
+| `cert-manager-istiocsr-cluster-admin-writes` | Create and update requests for `istiocsrs.operator.openshift.io` are allowed only for cluster administrators. The operator's own updates, status updates, and finalizer removal while an IstioCSR is being deleted are not affected. |
+| `cert-manager-istio-csr-configmap-create` | The istio-csr agent service account (`cert-manager-istio-csr` in the IstioCSR namespace) can create only the `istio-ca-root-cert` ConfigMap. Other users are not affected. |
+
+A cluster administrator is a user the API server authorizes for every verb on every resource
+at cluster scope, which is what a `ClusterRoleBinding` to the `cluster-admin` ClusterRole grants.
+Namespace-scoped grants do not qualify, including project `admin` and a `RoleBinding` to
+`cluster-admin`. A denied request returns `Forbidden` with the policy name.
+
+To check the installed policies:
+
+```bash
+oc get validatingadmissionpolicy,validatingadmissionpolicybinding -l app.kubernetes.io/managed-by=cert-manager-operator
+```
+
+### Allowing other users to manage IstioCSR
+
+If automation or users without cluster-wide permissions, for example a GitOps controller, must
+create or update `IstioCSR` resources, disable the IstioCSR policy by setting the
+`DISABLE_ISTIOCSR_ADMISSION_POLICY` environment variable on the operator's subscription:
+
+```bash
+oc -n cert-manager-operator patch subscription <subscription_name> --type='merge' -p '{"spec":{"config":{"env":[{"name":"DISABLE_ISTIOCSR_ADMISSION_POLICY","value":"true"}]}}}'
+```
+
+After the operator deployment rolls out, the operator removes the
+`cert-manager-istiocsr-cluster-admin-writes` policy and binding. Access to `IstioCSR` is then
+governed by RBAC alone. The ConfigMap policy stays in place. Remove the variable, or set it to
+`false`, to install the policy again. A value that is not a boolean leaves the policy enabled
+and is reported in the operator log.
+
+The policies are managed only while the IstioCSR feature is enabled on the operator. If the
+feature is turned off later, the operator no longer manages them and they stay in place; a
+cluster administrator can delete them with
+`oc delete validatingadmissionpolicybinding,validatingadmissionpolicy cert-manager-istiocsr-cluster-admin-writes cert-manager-istio-csr-configmap-create`.
+
+## ConfigMap access for the istio-csr agent
+
+The istio-csr agent creates the `istio-ca-root-cert` ConfigMap in data plane namespaces and
+watches ConfigMaps in all namespaces.
+
+- When `spec.istioCSRConfig.istioDataPlaneNamespaceSelector` is not set, the agent's ClusterRole
+  grants ConfigMap create in every namespace, as before.
+- When the selector is set, the ClusterRole keeps only cluster-wide ConfigMap `list` and `watch`.
+  The operator creates a `cert-manager-istio-csr-configmap` Role and RoleBinding in each
+  active namespace that matches the selector. These grant ConfigMap `create`, and `get` and
+  `update` of `istio-ca-root-cert`. The operator adds or removes them when namespace labels or
+  the selector change. If the selector matches no namespace, no namespace-scoped access is
+  granted and the operator records a `NoNamespacesSelected` event on the IstioCSR. Removing the
+  selector restores the cluster-wide grant and deletes the namespace-scoped Roles and
+  RoleBindings. Existing `istio-ca-root-cert` ConfigMaps are not deleted.
+
+An invalid selector sets the IstioCSR `Degraded` condition, and the operator leaves the
+existing access unchanged until the selector is fixed.

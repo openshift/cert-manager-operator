@@ -80,6 +80,10 @@ const (
 	// istiocsrCAKeyName is the key name holding the CA certificate in the issuer secret or the controller
 	// CA configmap.
 	istiocsrCAKeyName = "ca.crt"
+
+	// istioCARootCertConfigMapName is the ConfigMap the istio-csr operand creates in data plane
+	// namespaces. It holds the root CA used by the Istio data plane.
+	istioCARootCertConfigMapName = "istio-ca-root-cert"
 )
 
 var (

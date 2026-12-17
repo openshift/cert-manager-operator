@@ -101,7 +101,12 @@ func IsMultipleInstanceError(err error) bool {
 	return false
 }
 
-// ReconcileError implements the ReconcileError interface.
+// Error implements the error interface.
 func (e *ReconcileError) Error() string {
 	return fmt.Sprintf("%s: %s", e.Message, e.Err)
+}
+
+// Unwrap returns the underlying error so status causes on client errors remain visible.
+func (e *ReconcileError) Unwrap() error {
+	return e.Err
 }

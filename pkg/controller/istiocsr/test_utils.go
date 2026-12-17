@@ -31,7 +31,8 @@ const (
 )
 
 var (
-	testError = fmt.Errorf("test client error")
+	testError     = fmt.Errorf("test client error")
+	errTestClient = testError
 )
 
 func testReconciler(t *testing.T) *Reconciler {
