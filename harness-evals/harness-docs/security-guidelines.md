@@ -78,7 +78,7 @@ if effective.MinTLSVersion == configv1.VersionTLS13 {
   namespaced grants before narrowing the ClusterRole, and restore the ClusterRole before deleting
   them (`pkg/controller/istiocsr/namespaced_rbac.go`).
 - Operator permissions on `validatingadmissionpolicies`/`validatingadmissionpolicybindings` are
-  `resourceNames`-scoped for get/update/patch/delete; add new policy names to the marker in
+  `resourceNames`-scoped for get/update/delete; add new policy names to the marker in
   `pkg/controller/istiocsr/controller.go` instead of widening the rule.
 
 ## Admission Policies (IstioCSR)
@@ -89,6 +89,10 @@ if effective.MinTLSVersion == configv1.VersionTLS13 {
   so read-back objects compare equal; the envtest integration test checks this.
 - Keep match conditions and validations as simple, non-erroring CEL: `failurePolicy` is `Fail`,
   and the ConfigMap policy matches every ConfigMap create before its match condition filters.
+- Restore policy drift by replacing the whole spec with an update after a direct read
+  (`ensureWritePolicyObject`, `createOrUpdateObject`); server-side apply keeps list entries owned
+  by other field managers. Same-named objects without the managed-resource label are reported,
+  never taken over.
 
 ## Secrets Handling (TrustManager `secretTargets`)
 
