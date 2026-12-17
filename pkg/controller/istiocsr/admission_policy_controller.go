@@ -7,6 +7,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
 
 	"github.com/go-logr/logr"
 
@@ -36,6 +37,8 @@ type AdmissionPolicyReconciler struct {
 
 	log    logr.Logger
 	config AdmissionPolicyConfig
+	// apiReader reads objects directly from the API server, bypassing the label-filtered cache.
+	apiReader objectReader
 }
 
 // NewAdmissionPolicyReconciler returns a reconciler for the IstioCSR create/update policy.
@@ -48,6 +51,7 @@ func NewAdmissionPolicyReconciler(mgr ctrl.Manager, config AdmissionPolicyConfig
 		CtrlClient: c,
 		log:        ctrl.Log.WithName(AdmissionPolicyControllerName),
 		config:     config,
+		apiReader:  mgr.GetAPIReader(),
 	}, nil
 }
 
@@ -86,30 +90,90 @@ func (r *AdmissionPolicyReconciler) Reconcile(ctx context.Context, _ ctrl.Reques
 }
 
 func (r *AdmissionPolicyReconciler) applyWritePolicy(ctx context.Context) error {
-	if err := applyIfModified(ctx, r, istioCSRWritePolicyObject(r.config.OperatorUsername),
-		&admissionregistrationv1.ValidatingAdmissionPolicy{}, validatingAdmissionPolicyKind, admissionPolicySpecModified); err != nil {
+	if err := ensureWritePolicyObject(ctx, r, istioCSRWritePolicyObject(r.config.OperatorUsername),
+		func() *admissionregistrationv1.ValidatingAdmissionPolicy {
+			return &admissionregistrationv1.ValidatingAdmissionPolicy{}
+		},
+		validatingAdmissionPolicyKind, admissionPolicySpecModified,
+		func(dst, src *admissionregistrationv1.ValidatingAdmissionPolicy) { dst.Spec = *src.Spec.DeepCopy() }); err != nil {
 		return err
 	}
-	// The binding references the policy by name, so it is applied after the policy.
-	return applyIfModified(ctx, r, istioCSRWritePolicyBindingObject(),
-		&admissionregistrationv1.ValidatingAdmissionPolicyBinding{}, validatingAdmissionPolicyBindingKind, admissionPolicyBindingSpecModified)
+	// The binding references the policy by name, so it is reconciled after the policy.
+	return ensureWritePolicyObject(ctx, r, istioCSRWritePolicyBindingObject(),
+		func() *admissionregistrationv1.ValidatingAdmissionPolicyBinding {
+			return &admissionregistrationv1.ValidatingAdmissionPolicyBinding{}
+		},
+		validatingAdmissionPolicyBindingKind, admissionPolicyBindingSpecModified,
+		func(dst, src *admissionregistrationv1.ValidatingAdmissionPolicyBinding) {
+			dst.Spec = *src.Spec.DeepCopy()
+		})
 }
 
-// applyIfModified applies desired with Server-Side Apply when it does not exist, when
-// specModified reports drift against the live object, or when labels it manages changed.
-// existing must be an empty object of the same type as desired.
-func applyIfModified[T client.Object](ctx context.Context, r *AdmissionPolicyReconciler, desired, existing T, kind string, specModified func(desired, existing T) bool) error {
-	exists, err := r.Exists(ctx, client.ObjectKeyFromObject(desired), existing)
-	if err != nil {
-		return common.FromClientError(err, "failed to check if %s %q exists", kind, desired.GetName())
+// ensureWritePolicyObject creates desired when it does not exist. When the live object's spec
+// differs, or labels the operator sets are missing, it replaces the whole spec with an update
+// so entries added by other writers are removed as well; a server-side apply would keep list
+// entries owned by another field manager. Other metadata on the live object is kept. Each
+// update attempt reads the object directly, so a conflict is retried against the latest
+// version. An object with the same name that lacks the managed-resource label is reported and
+// left unchanged.
+func ensureWritePolicyObject[T client.Object](ctx context.Context, r *AdmissionPolicyReconciler, desired T, newObject func() T, kind string,
+	specModified func(desired, existing T) bool, setSpec func(dst, src T)) error {
+	key := client.ObjectKeyFromObject(desired)
+	inSync := func(existing T) bool {
+		return !specModified(desired, existing) && labelsContain(existing.GetLabels(), desired.GetLabels())
 	}
-	if exists && !specModified(desired, existing) && !common.ManagedMetadataModified(desired, existing, admissionPolicyFieldOwner) {
+
+	existing := newObject()
+	exists, err := lookupObject(ctx, r.CtrlClient, r.apiReader, key, existing)
+	if err != nil {
+		return common.FromClientError(err, "failed to check if %s %q exists", kind, key.Name)
+	}
+	switch {
+	case !exists:
+		err := r.Create(ctx, desired)
+		if err == nil {
+			r.log.V(1).Info("created object", "kind", kind, "name", key.Name)
+			return nil
+		}
+		if !apierrors.IsAlreadyExists(err) {
+			return common.FromClientError(err, "failed to create %s %q", kind, key.Name)
+		}
+		r.log.V(1).Info("object was created concurrently, reconciling the existing object", "kind", kind, "name", key.Name)
+	case !isOperatorManaged(existing):
+		return unmanagedObjectError(kind, key.Name)
+	case inSync(existing):
 		return nil
 	}
-	if err := r.Patch(ctx, desired, client.Apply, client.FieldOwner(admissionPolicyFieldOwner), client.ForceOwnership); err != nil {
-		return common.FromClientError(err, "failed to apply %s %q", kind, desired.GetName())
+
+	updated := false
+	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		current := newObject()
+		if err := r.apiReader.Get(ctx, key, current); err != nil {
+			return err
+		}
+		if !isOperatorManaged(current) {
+			return unmanagedObjectError(kind, key.Name)
+		}
+		if inSync(current) {
+			return nil
+		}
+		setSpec(current, desired)
+		current.SetLabels(mergeLabels(current.GetLabels(), desired.GetLabels()))
+		if err := r.Update(ctx, current); err != nil {
+			return err
+		}
+		updated = true
+		return nil
+	})
+	if err != nil {
+		if common.IsRetryRequiredError(err) {
+			return err
+		}
+		return common.FromClientError(err, "failed to restore %s %q", kind, key.Name)
 	}
-	r.log.V(1).Info("applied object", "kind", kind, "name", desired.GetName())
+	if updated {
+		r.log.V(1).Info("restored object to desired state", "kind", kind, "name", key.Name)
+	}
 	return nil
 }
 
@@ -133,7 +197,7 @@ func (r *AdmissionPolicyReconciler) deleteManagedObject(ctx context.Context, obj
 	if !exists {
 		return nil
 	}
-	if obj.GetLabels()[common.ManagedResourceLabelKey] != RequestEnqueueLabelValue {
+	if !isOperatorManaged(obj) {
 		r.log.Info("not deleting object that is not managed by the operator", "kind", kind, "name", key.Name)
 		return nil
 	}
