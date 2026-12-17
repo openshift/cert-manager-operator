@@ -401,15 +401,22 @@ var _ = Describe("Istio-CSR", Ordered, Label("Platform:Generic", "Feature:IstioC
 
 			By("verifying namespace-scoped ConfigMap RBAC exists only in matching namespaces")
 			for _, testNs := range testNamespaces {
-				wantGrant := testNs.Labels[testCAInjectionLabel] == "enabled"
+				if testNs.Labels[testCAInjectionLabel] == "enabled" {
+					Eventually(func() (bool, error) {
+						return configMapRBACExists(ctx, clientset, testNs.Name)
+					}, lowTimeout, fastPollInterval).Should(BeTrue(), "Role and RoleBinding should exist in selected namespace %s", testNs.Name)
+					continue
+				}
 				Eventually(func() (bool, error) {
-					return configMapRBACExists(ctx, clientset, testNs.Name)
-				}, lowTimeout, fastPollInterval).Should(Equal(wantGrant), "namespace %s", testNs.Name)
+					return configMapRBACAbsent(ctx, clientset, testNs.Name)
+				}, lowTimeout, fastPollInterval).Should(BeTrue(), "Role and RoleBinding should both be absent in namespace %s", testNs.Name)
 			}
 
 			By("verifying the ClusterRole keeps cluster-wide ConfigMap list/watch but not create")
-			Expect(clusterRoleGrantsConfigMapVerb(ctx, clientset, istioCSRStatus.ClusterRole, "create")).To(BeFalse())
-			Expect(clusterRoleGrantsConfigMapVerb(ctx, clientset, istioCSRStatus.ClusterRole, "watch")).To(BeTrue())
+			Expect(clusterRoleGrantsConfigMapVerb(ctx, clientset, istioCSRStatus.ClusterRole, "create")).To(BeFalse(),
+				"ClusterRole %s should not grant cluster-wide ConfigMap create while the selector is set", istioCSRStatus.ClusterRole)
+			Expect(clusterRoleGrantsConfigMapVerb(ctx, clientset, istioCSRStatus.ClusterRole, "watch")).To(BeTrue(),
+				"ClusterRole %s should keep cluster-wide ConfigMap watch", istioCSRStatus.ClusterRole)
 
 			By("verifying ConfigMap creation based on namespace selector")
 			var matchingNs *corev1.Namespace
@@ -467,9 +474,10 @@ var _ = Describe("Istio-CSR", Ordered, Label("Platform:Generic", "Feature:IstioC
 			log.Printf("IstioCSR status: %+v", istioCSRStatus)
 
 			By("verifying the existing ClusterRole path grants ConfigMap create without namespace-scoped grants")
-			Expect(clusterRoleGrantsConfigMapVerb(ctx, clientset, istioCSRStatus.ClusterRole, "create")).To(BeTrue())
+			Expect(clusterRoleGrantsConfigMapVerb(ctx, clientset, istioCSRStatus.ClusterRole, "create")).To(BeTrue(),
+				"ClusterRole %s should grant ConfigMap create when no selector is set", istioCSRStatus.ClusterRole)
 			for _, testNs := range testNamespaces {
-				Expect(configMapRBACExists(ctx, clientset, testNs.Name)).To(BeFalse(), "namespace %s", testNs.Name)
+				Expect(configMapRBACAbsent(ctx, clientset, testNs.Name)).To(BeTrue(), "Role and RoleBinding should both be absent in namespace %s", testNs.Name)
 			}
 
 			By("waiting for istio-ca-root-cert ConfigMap to be created in all test namespaces")
@@ -513,20 +521,20 @@ var _ = Describe("Istio-CSR", Ordered, Label("Platform:Generic", "Feature:IstioC
 			Expect(relabeled).NotTo(BeNil())
 
 			By("labeling a non-matching namespace so the selector matches it")
-			Expect(setNamespaceLabel(ctx, clientset, relabeled.Name, testCAInjectionLabel, "enabled")).To(Succeed())
+			Expect(setNamespaceLabel(ctx, clientset, relabeled.Name, testCAInjectionLabel, "enabled")).To(Succeed(), "labeling namespace %s", relabeled.Name)
 			Eventually(func() (bool, error) {
 				return configMapRBACExists(ctx, clientset, relabeled.Name)
-			}, lowTimeout, fastPollInterval).Should(BeTrue())
-			Expect(pollTillConfigMapAvailable(ctx, clientset, relabeled.Name, "istio-ca-root-cert")).To(Succeed())
+			}, lowTimeout, fastPollInterval).Should(BeTrue(), "Role and RoleBinding should be created in newly selected namespace %s", relabeled.Name)
+			Expect(pollTillConfigMapAvailable(ctx, clientset, relabeled.Name, "istio-ca-root-cert")).To(Succeed(), "istio-ca-root-cert in namespace %s", relabeled.Name)
 
 			By("removing the label so the namespace is no longer selected")
-			Expect(setNamespaceLabel(ctx, clientset, relabeled.Name, testCAInjectionLabel, "")).To(Succeed())
+			Expect(setNamespaceLabel(ctx, clientset, relabeled.Name, testCAInjectionLabel, "")).To(Succeed(), "unlabeling namespace %s", relabeled.Name)
 			Eventually(func() (bool, error) {
-				return configMapRBACExists(ctx, clientset, relabeled.Name)
-			}, lowTimeout, fastPollInterval).Should(BeFalse())
+				return configMapRBACAbsent(ctx, clientset, relabeled.Name)
+			}, lowTimeout, fastPollInterval).Should(BeTrue(), "Role and RoleBinding should both be removed from deselected namespace %s", relabeled.Name)
 			By("verifying the existing ConfigMap is retained, only the write access is removed")
 			_, err := clientset.CoreV1().ConfigMaps(relabeled.Name).Get(ctx, "istio-ca-root-cert", metav1.GetOptions{})
-			Expect(err).NotTo(HaveOccurred())
+			Expect(err).NotTo(HaveOccurred(), "istio-ca-root-cert should be retained in namespace %s", relabeled.Name)
 
 			By("removing istioDataPlaneNamespaceSelector from the IstioCSR")
 			Eventually(func() error {
@@ -542,11 +550,11 @@ var _ = Describe("Istio-CSR", Ordered, Label("Platform:Generic", "Feature:IstioC
 			By("verifying the ClusterRole grants ConfigMap create again and namespace-scoped grants are removed")
 			Eventually(func() (bool, error) {
 				return clusterRoleGrantsConfigMapVerb(ctx, clientset, istioCSRStatus.ClusterRole, "create")
-			}, lowTimeout, fastPollInterval).Should(BeTrue())
+			}, lowTimeout, fastPollInterval).Should(BeTrue(), "ClusterRole %s should grant ConfigMap create again", istioCSRStatus.ClusterRole)
 			for _, testNs := range testNamespaces {
 				Eventually(func() (bool, error) {
-					return configMapRBACExists(ctx, clientset, testNs.Name)
-				}, lowTimeout, fastPollInterval).Should(BeFalse(), "namespace %s", testNs.Name)
+					return configMapRBACAbsent(ctx, clientset, testNs.Name)
+				}, lowTimeout, fastPollInterval).Should(BeTrue(), "Role and RoleBinding should both be removed from namespace %s", testNs.Name)
 				Expect(pollTillConfigMapAvailable(ctx, clientset, testNs.Name, "istio-ca-root-cert")).To(Succeed(), "namespace %s", testNs.Name)
 			}
 		})
@@ -560,9 +568,10 @@ var _ = Describe("Istio-CSR", Ordered, Label("Platform:Generic", "Feature:IstioC
 			defer loader.DeleteFromFile(AssetFunc(testassets.ReadFile).WithTemplateValues(noMatchConfig), istioCSROperandManifest, ns.Name)
 			istioCSRStatus := expectIstioCSROperandReady(ctx, clientset, loader, ns.Name)
 
-			Expect(clusterRoleGrantsConfigMapVerb(ctx, clientset, istioCSRStatus.ClusterRole, "create")).To(BeFalse())
+			Expect(clusterRoleGrantsConfigMapVerb(ctx, clientset, istioCSRStatus.ClusterRole, "create")).To(BeFalse(),
+				"ClusterRole %s should not grant cluster-wide ConfigMap create while the selector is set", istioCSRStatus.ClusterRole)
 			for _, testNs := range testNamespaces {
-				Expect(configMapRBACExists(ctx, clientset, testNs.Name)).To(BeFalse(), "namespace %s", testNs.Name)
+				Expect(configMapRBACAbsent(ctx, clientset, testNs.Name)).To(BeTrue(), "Role and RoleBinding should both be absent in namespace %s", testNs.Name)
 				Expect(pollTillConfigMapRemains(ctx, clientset, testNs.Name, "istio-ca-root-cert", lowTimeout)).To(Succeed(), "namespace %s", testNs.Name)
 			}
 		})
@@ -622,10 +631,9 @@ var _ = Describe("Istio-CSR", Ordered, Label("Platform:Generic", "Feature:IstioC
 
 			By("verifying the operand service account is not denied for istio-ca-root-cert")
 			err := dryRunCreateConfigMapAs(ctx, ns.Name, "istio-ca-root-cert", operandUser, serviceAccountGroups(ns.Name)...)
-			if err != nil {
-				// The operand may already have created it; AlreadyExists is returned after admission.
-				Expect(apierrors.IsAlreadyExists(err)).To(BeTrue(), "unexpected error: %v", err)
-			}
+			// The operand may already have created it; AlreadyExists is returned after admission.
+			Expect(err == nil || apierrors.IsAlreadyExists(err)).To(BeTrue(),
+				"dry-run create of istio-ca-root-cert by the operand service account should be admitted, got: %v", err)
 		})
 	})
 
@@ -643,6 +651,9 @@ var _ = Describe("Istio-CSR", Ordered, Label("Platform:Generic", "Feature:IstioC
 				return istioCSRWritePolicyInstalled(ctx, clientset)
 			}, lowTimeout, fastPollInterval).Should(BeTrue())
 			_, getErr := clientset.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(ctx, testutils.ConfigMapCreatePolicyName, metav1.GetOptions{})
+			if getErr != nil && !apierrors.IsNotFound(getErr) {
+				Expect(getErr).NotTo(HaveOccurred(), "reading the ConfigMap create policy")
+			}
 			configMapPolicyPresent := getErr == nil
 
 			original, err := getSubscriptionEnvVar(ctx, loader, envName)
@@ -665,15 +676,13 @@ var _ = Describe("Istio-CSR", Ordered, Label("Platform:Generic", "Feature:IstioC
 
 			By("verifying the IstioCSR write policy and binding are removed")
 			Eventually(func() (bool, error) {
-				return istioCSRWritePolicyInstalled(ctx, clientset)
-			}, lowTimeout, fastPollInterval).Should(BeFalse())
-			_, err = clientset.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Get(ctx, testutils.IstioCSRWritePolicyName, metav1.GetOptions{})
-			Expect(apierrors.IsNotFound(err)).To(BeTrue(), "binding should be removed: %v", err)
+				return istioCSRWritePolicyAbsent(ctx, clientset)
+			}, lowTimeout, fastPollInterval).Should(BeTrue(), "IstioCSR write policy and binding should both be removed while disabled")
 
 			if configMapPolicyPresent {
 				By("verifying the ConfigMap create policy is not affected by the opt-out")
 				_, err = clientset.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(ctx, testutils.ConfigMapCreatePolicyName, metav1.GetOptions{})
-				Expect(err).NotTo(HaveOccurred())
+				Expect(err).NotTo(HaveOccurred(), "the ConfigMap create policy should remain while the IstioCSR write policy is disabled")
 			}
 
 			By("enabling the IstioCSR write policy again")
