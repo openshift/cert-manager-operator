@@ -49,12 +49,14 @@ spec:
 | Environment variable | Effect when `"true"` |
 |---|---|
 | `DISABLE_ISTIOCSR_ADMISSION_POLICY` | Removes the `cert-manager-istiocsr-cluster-admin-writes` policy and binding. Access to `IstioCSR` is then governed by RBAC alone. The ConfigMap policy stays unless also disabled. |
-| `DISABLE_ISTIOCSR_CONFIGMAP_CREATE_POLICY` | Removes the `cert-manager-istio-csr-configmap-create` policy and binding. |
+| `DISABLE_ISTIOCSR_CONFIGMAP_CREATE_POLICY` | Removes the `cert-manager-istio-csr-configmap-create` policy and binding, including when no IstioCSR exists. |
 
 Use `DISABLE_ISTIOCSR_ADMISSION_POLICY` when automation or users without cluster-wide
 permissions, for example a GitOps controller, must create or update `IstioCSR` resources.
 Remove a variable, or set it to `false`, to install that policy again. A value that is not a
-boolean leaves the policy enabled and is reported in the operator log.
+boolean leaves the policy enabled and is reported in the operator log. Opt-outs take effect
+after the operator deployment rolls out; the admission-policy controller applies them at
+startup even when no IstioCSR is present.
 
 The policies are managed only while the IstioCSR feature is enabled on the operator. If the
 feature is turned off later, the operator no longer manages them and they stay in place; a
@@ -91,3 +93,11 @@ namespace-scoped `cert-manager-istio-csr-configmap` Roles and RoleBindings eithe
 that is still running keeps the access it needs. Remove those Roles and RoleBindings only after
 the agent no longer needs them. If an IstioCSR is created again, the operator reconciles the
 grants to match its selector.
+
+The ConfigMap-create ValidatingAdmissionPolicy is a cluster-wide singleton that matches the
+service account of the **current** IstioCSR. If an old agent is left running after deletion and
+a new IstioCSR is created in another namespace, the policy retargets to the new service
+account. Until the leftover agent and its RBAC are removed, the old service account is
+constrained only by its ClusterRole (and any remaining namespace-scoped grants), not by the
+name restriction in the policy. Clean up retained operands before recreating IstioCSR in a
+different namespace when that restriction must stay in force for the old agent.

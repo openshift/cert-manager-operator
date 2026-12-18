@@ -33,11 +33,14 @@ func (r *Reconciler) createOrApplyRBACResource(istiocsr *v1alpha1.IstioCSR, reso
 	// only in the selected namespaces. Those grants are created before the ClusterRole drops
 	// its cluster-wide ConfigMap write rules, so the running operand keeps access in the
 	// selected namespaces across the update.
+	var staleCleanupErr error
 	if namespaceScopedConfigMaps {
-		if err := r.createOrApplyNamespacedConfigMapRBAC(istiocsr, selector, serviceAccount, resourceLabels); err != nil {
-			r.log.Error(err, "failed to reconcile namespace-scoped configmap rbac resources")
-			return err
+		grantErr, cleanupErr := r.createOrApplyNamespacedConfigMapRBAC(istiocsr, selector, serviceAccount, resourceLabels)
+		if grantErr != nil {
+			r.log.Error(grantErr, "failed to reconcile namespace-scoped configmap rbac resources")
+			return joinReconcileErrors(grantErr, cleanupErr)
 		}
+		staleCleanupErr = cleanupErr
 	}
 
 	clusterRoleName, err := r.createOrApplyClusterRoles(istiocsr, resourceLabels, istioCSRCreateRecon, namespaceScopedConfigMaps)
@@ -81,6 +84,11 @@ func (r *Reconciler) createOrApplyRBACResource(istiocsr *v1alpha1.IstioCSR, reso
 		}
 	}
 
+	// Narrowing already ran when grants succeeded; still surface cleanup failure for retry.
+	if staleCleanupErr != nil {
+		r.log.Error(staleCleanupErr, "failed to remove stale namespace-scoped configmap rbac resources")
+		return staleCleanupErr
+	}
 	return nil
 }
 
