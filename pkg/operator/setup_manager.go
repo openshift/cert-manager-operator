@@ -391,7 +391,8 @@ func buildCacheObjectList(config ControllerConfig) (map[client.Object]cache.ByOb
 			return nil, fmt.Errorf("failed to configure IstioCSR cache: %w", err)
 		}
 		// Informers for the admission policy types start only when the API is served;
-		// otherwise the cache would fail to sync.
+		// otherwise the cache would fail to sync. Opt-out env vars that disable installing
+		// a policy still need these informers so the controllers can delete managed objects.
 		if config.IstioCSRAdmissionPolicy.APIAvailable {
 			if err := addControllerCacheConfig(objectList, istiocsr.RequestEnqueueLabelValue, istioCSRAdmissionPolicyResources); err != nil {
 				return nil, fmt.Errorf("failed to configure IstioCSR admission policy cache: %w", err)

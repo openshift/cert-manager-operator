@@ -8,12 +8,14 @@ import (
 
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apiserver/pkg/authentication/serviceaccount"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/openshift/cert-manager-operator/api/operator/v1alpha1"
+	"github.com/openshift/cert-manager-operator/pkg/controller/common"
 )
 
 // The policy names below are also listed in the resourceNames of the admissionregistration
@@ -32,11 +34,21 @@ const (
 	// spec.config.env. It does not affect the ConfigMap create policy.
 	DisableIstioCSRWritePolicyEnvVarName = "DISABLE_ISTIOCSR_ADMISSION_POLICY"
 
+	// DisableIstioCSRConfigMapCreatePolicyEnvVarName turns off the ConfigMap create admission
+	// policy that limits the istio-csr service account to creating istio-ca-root-cert.
+	DisableIstioCSRConfigMapCreatePolicyEnvVarName = "DISABLE_ISTIOCSR_CONFIGMAP_CREATE_POLICY"
+
+	// DisableIstioCSRNamespacedRBACEnvVarName turns off namespace-scoped ConfigMap RBAC when
+	// istioDataPlaneNamespaceSelector is set. Cluster-wide ConfigMap create stays on the
+	// operand ClusterRole.
+	DisableIstioCSRNamespacedRBACEnvVarName = "DISABLE_ISTIOCSR_NAMESPACED_RBAC"
+
 	validatingAdmissionPolicyKind        = "validatingadmissionpolicy"
 	validatingAdmissionPolicyBindingKind = "validatingadmissionpolicybinding"
 )
 
-// AdmissionPolicyConfig holds the admission policy settings resolved once at operator startup.
+// AdmissionPolicyConfig holds the admission policy and related IstioCSR opt-out settings
+// resolved once at operator startup.
 type AdmissionPolicyConfig struct {
 	// APIAvailable is true when the cluster serves both validatingadmissionpolicies and
 	// validatingadmissionpolicybindings in admissionregistration.k8s.io/v1. No admission policy
@@ -45,6 +57,15 @@ type AdmissionPolicyConfig struct {
 
 	// WritePolicyDisabled is true when DisableIstioCSRWritePolicyEnvVarName is set to a true value.
 	WritePolicyDisabled bool
+
+	// ConfigMapCreatePolicyDisabled is true when DisableIstioCSRConfigMapCreatePolicyEnvVarName
+	// is set to a true value.
+	ConfigMapCreatePolicyDisabled bool
+
+	// NamespacedRBACDisabled is true when DisableIstioCSRNamespacedRBACEnvVarName is set to a
+	// true value. The operand still receives --configmap-namespace-selector when the CR sets
+	// istioDataPlaneNamespaceSelector; only the RBAC narrowing is skipped.
+	NamespacedRBACDisabled bool
 
 	// OperatorUsername is the user name of the operator's own service account. The operator
 	// updates IstioCSR objects (finalizer, processed annotation), so the IstioCSR create/update
@@ -57,13 +78,32 @@ type AdmissionPolicyConfig struct {
 // A value strconv.ParseBool cannot parse also keeps the policy enabled, and the parse error
 // is returned so the caller can log it.
 func WritePolicyDisabledFromEnv(lookupEnv func(string) (string, bool)) (bool, error) {
-	value, ok := lookupEnv(DisableIstioCSRWritePolicyEnvVarName)
+	return boolEnvDisabled(lookupEnv, DisableIstioCSRWritePolicyEnvVarName)
+}
+
+// ConfigMapCreatePolicyDisabledFromEnv reports whether
+// DisableIstioCSRConfigMapCreatePolicyEnvVarName turns off the ConfigMap create admission policy.
+func ConfigMapCreatePolicyDisabledFromEnv(lookupEnv func(string) (string, bool)) (bool, error) {
+	return boolEnvDisabled(lookupEnv, DisableIstioCSRConfigMapCreatePolicyEnvVarName)
+}
+
+// NamespacedRBACDisabledFromEnv reports whether DisableIstioCSRNamespacedRBACEnvVarName turns
+// off namespace-scoped ConfigMap RBAC.
+func NamespacedRBACDisabledFromEnv(lookupEnv func(string) (string, bool)) (bool, error) {
+	return boolEnvDisabled(lookupEnv, DisableIstioCSRNamespacedRBACEnvVarName)
+}
+
+// boolEnvDisabled reports whether envName is set to a true value. An unset or empty value keeps
+// the feature enabled. A value strconv.ParseBool cannot parse also keeps it enabled, and the
+// parse error is returned so the caller can log it.
+func boolEnvDisabled(lookupEnv func(string) (string, bool), envName string) (bool, error) {
+	value, ok := lookupEnv(envName)
 	if !ok || value == "" {
 		return false, nil
 	}
 	disabled, err := strconv.ParseBool(value)
 	if err != nil {
-		return false, fmt.Errorf("invalid %s value %q: %w", DisableIstioCSRWritePolicyEnvVarName, value, err)
+		return false, fmt.Errorf("invalid %s value %q: %w", envName, value, err)
 	}
 	return disabled, nil
 }
@@ -221,6 +261,35 @@ func (r *Reconciler) createOrApplyConfigMapCreatePolicy(istiocsr *v1alpha1.Istio
 	binding := configMapCreatePolicyBindingObject(resourceLabels)
 	updateResourceLabelsWithIstioMapperLabels(binding, istiocsr.GetNamespace(), resourceLabels)
 	return r.createOrApplyClusterScopedObject(istiocsr, binding, &admissionregistrationv1.ValidatingAdmissionPolicyBinding{}, validatingAdmissionPolicyBindingKind)
+}
+
+// removeConfigMapCreatePolicy deletes the ConfigMap create binding first so the policy stops
+// being enforced, then the policy. Objects that lack the managed-resource label are left in place.
+func (r *Reconciler) removeConfigMapCreatePolicy() error {
+	if err := r.deleteManagedConfigMapCreatePolicyObject(&admissionregistrationv1.ValidatingAdmissionPolicyBinding{}, validatingAdmissionPolicyBindingKind); err != nil {
+		return err
+	}
+	return r.deleteManagedConfigMapCreatePolicyObject(&admissionregistrationv1.ValidatingAdmissionPolicy{}, validatingAdmissionPolicyKind)
+}
+
+func (r *Reconciler) deleteManagedConfigMapCreatePolicyObject(obj client.Object, kind string) error {
+	key := client.ObjectKey{Name: ConfigMapCreatePolicyName}
+	exists, err := r.Exists(r.ctx, key, obj)
+	if err != nil {
+		return common.FromClientError(err, "failed to check if %s %q exists", kind, key.Name)
+	}
+	if !exists {
+		return nil
+	}
+	if !isOperatorManaged(obj) {
+		r.log.Info("not deleting object that is not managed by the operator", "kind", kind, "name", key.Name)
+		return nil
+	}
+	if err := r.Delete(r.ctx, obj); err != nil && !apierrors.IsNotFound(err) {
+		return common.FromClientError(err, "failed to delete %s %q", kind, key.Name)
+	}
+	r.log.V(1).Info("deleted object", "kind", kind, "name", key.Name)
+	return nil
 }
 
 // createOrApplyClusterScopedObject creates or updates desired and records an event when it changed.

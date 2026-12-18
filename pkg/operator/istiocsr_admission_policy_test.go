@@ -91,9 +91,33 @@ func TestResolveIstioCSRAdmissionPolicyConfig(t *testing.T) {
 			want:      istiocsr.AdmissionPolicyConfig{APIAvailable: true, WritePolicyDisabled: true, OperatorUsername: defaultUsername},
 		},
 		{
+			name:      "opt-out env var disables the configmap create policy",
+			discovery: fakeAdmissionDiscovery("validatingadmissionpolicies", "validatingadmissionpolicybindings"),
+			env:       map[string]string{istiocsr.DisableIstioCSRConfigMapCreatePolicyEnvVarName: "true"},
+			want:      istiocsr.AdmissionPolicyConfig{APIAvailable: true, ConfigMapCreatePolicyDisabled: true, OperatorUsername: defaultUsername},
+		},
+		{
+			name:      "opt-out env var disables namespaced configmap rbac",
+			discovery: fakeAdmissionDiscovery("validatingadmissionpolicies", "validatingadmissionpolicybindings"),
+			env:       map[string]string{istiocsr.DisableIstioCSRNamespacedRBACEnvVarName: "true"},
+			want:      istiocsr.AdmissionPolicyConfig{APIAvailable: true, NamespacedRBACDisabled: true, OperatorUsername: defaultUsername},
+		},
+		{
 			name:      "invalid opt-out value keeps the policy enabled",
 			discovery: fakeAdmissionDiscovery("validatingadmissionpolicies", "validatingadmissionpolicybindings"),
 			env:       map[string]string{istiocsr.DisableIstioCSRWritePolicyEnvVarName: "maybe"},
+			want:      istiocsr.AdmissionPolicyConfig{APIAvailable: true, OperatorUsername: defaultUsername},
+		},
+		{
+			name:      "invalid configmap create opt-out keeps the policy enabled",
+			discovery: fakeAdmissionDiscovery("validatingadmissionpolicies", "validatingadmissionpolicybindings"),
+			env:       map[string]string{istiocsr.DisableIstioCSRConfigMapCreatePolicyEnvVarName: "maybe"},
+			want:      istiocsr.AdmissionPolicyConfig{APIAvailable: true, OperatorUsername: defaultUsername},
+		},
+		{
+			name:      "invalid namespaced rbac opt-out keeps namespaced rbac enabled",
+			discovery: fakeAdmissionDiscovery("validatingadmissionpolicies", "validatingadmissionpolicybindings"),
+			env:       map[string]string{istiocsr.DisableIstioCSRNamespacedRBACEnvVarName: "maybe"},
 			want:      istiocsr.AdmissionPolicyConfig{APIAvailable: true, OperatorUsername: defaultUsername},
 		},
 		{
@@ -159,6 +183,15 @@ func TestBuildCacheObjectListAdmissionPolicies(t *testing.T) {
 		{
 			name:      "istiocsr with served admission policy API caches policy objects with the managed label",
 			config:    ControllerConfig{EnableIstioCSR: true, IstioCSRAdmissionPolicy: istiocsr.AdmissionPolicyConfig{APIAvailable: true}},
+			wantCache: true,
+		},
+		{
+			name: "opt-outs still cache policy objects when the API is served",
+			config: ControllerConfig{EnableIstioCSR: true, IstioCSRAdmissionPolicy: istiocsr.AdmissionPolicyConfig{
+				APIAvailable:                  true,
+				WritePolicyDisabled:           true,
+				ConfigMapCreatePolicyDisabled: true,
+			}},
 			wantCache: true,
 		},
 		{
