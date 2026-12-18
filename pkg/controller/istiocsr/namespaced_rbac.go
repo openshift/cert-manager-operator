@@ -78,6 +78,11 @@ func namespacedConfigMapRules() []rbacv1.PolicyRule {
 // createOrApplyNamespacedConfigMapRBAC creates or updates the ConfigMap Role and RoleBinding in
 // every active namespace that matches selector, then removes the ones left in namespaces that
 // are no longer selected.
+//
+// The selected namespaces are determined before any write. Stale grants are removed even when
+// a grant in a selected namespace fails, so access does not remain in namespaces the selector
+// no longer matches. Any failure is returned, which keeps the caller from narrowing the
+// ClusterRole until every selected namespace has its grant.
 func (r *Reconciler) createOrApplyNamespacedConfigMapRBAC(istiocsr *v1alpha1.IstioCSR, selector labels.Selector, serviceAccount string, resourceLabels map[string]string) error {
 	namespaces, err := r.selectedDataPlaneNamespaces(selector)
 	if err != nil {
@@ -88,19 +93,25 @@ func (r *Reconciler) createOrApplyNamespacedConfigMapRBAC(istiocsr *v1alpha1.Ist
 			"istioDataPlaneNamespaceSelector %q matches no active namespace, no namespace-scoped configmap access is granted", selector.String())
 	}
 
-	var applied int
 	keep := make(map[string]struct{}, len(namespaces))
+	for _, namespace := range namespaces {
+		keep[namespace] = struct{}{}
+	}
+
+	var applied int
+	var grantErrs []error
 	for _, namespace := range namespaces {
 		changed, err := r.createOrApplyNamespacedConfigMapGrant(istiocsr.GetNamespace(), namespace, serviceAccount, resourceLabels)
 		if namespaceTerminating(err) {
 			// Leftover objects in the namespace are removed as stale below or with the namespace.
 			r.log.V(2).Info("skipping namespace-scoped configmap rbac in terminating namespace", "namespace", namespace)
+			delete(keep, namespace)
 			continue
 		}
 		if err != nil {
-			return err
+			grantErrs = append(grantErrs, err)
+			continue
 		}
-		keep[namespace] = struct{}{}
 		if changed {
 			applied++
 		}
@@ -110,7 +121,8 @@ func (r *Reconciler) createOrApplyNamespacedConfigMapRBAC(istiocsr *v1alpha1.Ist
 			"namespace-scoped configmap role and rolebinding reconciled in %d namespace(s)", applied)
 	}
 
-	return r.deleteStaleNamespacedConfigMapRBAC(istiocsr, keep)
+	cleanupErr := r.deleteStaleNamespacedConfigMapRBAC(istiocsr, keep)
+	return joinReconcileErrors(append([]error{cleanupErr}, grantErrs...)...)
 }
 
 // createOrApplyNamespacedConfigMapGrant creates or updates the ConfigMap Role and RoleBinding
@@ -204,22 +216,31 @@ func (r *Reconciler) deleteStaleNamespacedConfigMapRBAC(istiocsr *v1alpha1.Istio
 	if err := r.List(r.ctx, roleBindings, client.MatchingLabels{requestEnqueueLabelKey: requestEnqueueLabelValue}); err != nil {
 		return FromClientError(err, "failed to list namespace-scoped configmap rolebindings")
 	}
+	// A failed delete does not stop the others, so one stuck namespace does not leave access in
+	// every other namespace that is no longer selected.
+	var errs []error
+	failedNamespaces := map[string]struct{}{}
 	for i := range roleBindings.Items {
 		if err := r.deleteStaleNamespacedObject(istiocsr, &roleBindings.Items[i], roleBindingKind, isStale); err != nil {
-			return err
+			errs = append(errs, err)
+			failedNamespaces[roleBindings.Items[i].GetNamespace()] = struct{}{}
 		}
 	}
 
 	roles := &rbacv1.RoleList{}
 	if err := r.List(r.ctx, roles, client.MatchingLabels{requestEnqueueLabelKey: requestEnqueueLabelValue}); err != nil {
-		return FromClientError(err, "failed to list namespace-scoped configmap roles")
+		return joinReconcileErrors(append(errs, FromClientError(err, "failed to list namespace-scoped configmap roles"))...)
 	}
 	for i := range roles.Items {
+		// A Role is deleted only after its RoleBinding is gone.
+		if _, failed := failedNamespaces[roles.Items[i].GetNamespace()]; failed {
+			continue
+		}
 		if err := r.deleteStaleNamespacedObject(istiocsr, &roles.Items[i], roleKind, isStale); err != nil {
-			return err
+			errs = append(errs, err)
 		}
 	}
-	return nil
+	return joinReconcileErrors(errs...)
 }
 
 func (r *Reconciler) deleteStaleNamespacedObject(istiocsr *v1alpha1.IstioCSR, obj client.Object, kind string, isStale func(client.Object) bool) error {
@@ -227,7 +248,13 @@ func (r *Reconciler) deleteStaleNamespacedObject(istiocsr *v1alpha1.IstioCSR, ob
 		return nil
 	}
 	name := fmt.Sprintf("%s/%s", obj.GetNamespace(), obj.GetName())
-	if err := r.Delete(r.ctx, obj); err != nil && !apierrors.IsNotFound(err) {
+	// The UID precondition keeps a delete based on the cached list from removing a different
+	// object created under the same name in the meantime.
+	var opts []client.DeleteOption
+	if uid := obj.GetUID(); uid != "" {
+		opts = append(opts, client.Preconditions{UID: &uid})
+	}
+	if err := r.Delete(r.ctx, obj, opts...); err != nil && !apierrors.IsNotFound(err) {
 		return FromClientError(err, "failed to delete stale namespace-scoped configmap %s %s", kind, name)
 	}
 	r.log.V(1).Info("deleted stale namespace-scoped configmap rbac resource", "kind", kind, "name", name)

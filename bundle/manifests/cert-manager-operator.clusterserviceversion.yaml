@@ -389,7 +389,6 @@ spec:
           verbs:
           - delete
           - get
-          - patch
           - update
         - apiGroups:
           - apiextensions.k8s.io

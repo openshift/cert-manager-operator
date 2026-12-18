@@ -54,13 +54,15 @@ type Reconciler struct {
 	scheme        *runtime.Scheme
 	// admissionPolicy holds the admission policy settings resolved at operator startup.
 	admissionPolicy AdmissionPolicyConfig
+	// apiReader reads objects directly from the API server, bypassing the label-filtered cache.
+	apiReader objectReader
 }
 
 // +kubebuilder:rbac:groups=operator.openshift.io,resources=istiocsrs,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups=operator.openshift.io,resources=istiocsrs/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=operator.openshift.io,resources=istiocsrs/finalizers,verbs=update
 // +kubebuilder:rbac:groups=admissionregistration.k8s.io,resources=validatingadmissionpolicies;validatingadmissionpolicybindings,verbs=create;list;watch
-// +kubebuilder:rbac:groups=admissionregistration.k8s.io,resources=validatingadmissionpolicies;validatingadmissionpolicybindings,resourceNames=cert-manager-istiocsr-cluster-admin-writes;cert-manager-istio-csr-configmap-create,verbs=get;update;patch;delete
+// +kubebuilder:rbac:groups=admissionregistration.k8s.io,resources=validatingadmissionpolicies;validatingadmissionpolicybindings,resourceNames=cert-manager-istiocsr-cluster-admin-writes;cert-manager-istio-csr-configmap-create,verbs=get;update;delete
 
 // New returns a new Reconciler instance.
 // admissionPolicy is resolved once at operator startup from discovery and the operator environment.
@@ -76,6 +78,7 @@ func New(mgr ctrl.Manager, admissionPolicy AdmissionPolicyConfig) (*Reconciler, 
 		log:             ctrl.Log.WithName(ControllerName),
 		scheme:          mgr.GetScheme(),
 		admissionPolicy: admissionPolicy,
+		apiReader:       mgr.GetAPIReader(),
 	}, nil
 }
 
