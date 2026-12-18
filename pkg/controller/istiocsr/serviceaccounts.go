@@ -64,3 +64,8 @@ func (r *Reconciler) updateServiceAccountNameInStatus(istiocsr *v1alpha1.IstioCS
 	istiocsr.Status.ServiceAccount = serviceAccount.GetName()
 	return r.updateStatus(r.ctx, istiocsr)
 }
+
+// operandServiceAccountName returns the name of the istio-csr operand ServiceAccount.
+func operandServiceAccountName() string {
+	return decodeServiceAccountObjBytes(assets.MustAsset(serviceAccountAssetName)).GetName()
+}
