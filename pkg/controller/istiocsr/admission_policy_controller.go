@@ -56,7 +56,9 @@ func NewAdmissionPolicyReconciler(mgr ctrl.Manager, config AdmissionPolicyConfig
 }
 
 // SetupWithManager registers the reconciler. A one-time event reconciles the policy when the
-// manager starts. Watches on the policy and binding restore them after drift or deletion.
+// manager starts. Watches on the policy and binding restore them after drift or deletion. The
+// cache holds only objects with the managed-resource label, so an object that loses the label
+// is observed as deleted and reconciled again, and the reconciler reads it directly.
 func (r *AdmissionPolicyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	request := reconcile.Request{NamespacedName: types.NamespacedName{Name: IstioCSRWritePolicyName}}
 	enqueue := handler.EnqueueRequestsFromMapFunc(func(context.Context, client.Object) []reconcile.Request {
@@ -114,8 +116,12 @@ func (r *AdmissionPolicyReconciler) applyWritePolicy(ctx context.Context) error 
 // so entries added by other writers are removed as well; a server-side apply would keep list
 // entries owned by another field manager. Other metadata on the live object is kept. Each
 // update attempt reads the object directly, so a conflict is retried against the latest
-// version. An object with the same name that lacks the managed-resource label is reported and
-// left unchanged.
+// version.
+//
+// The IstioCSR create/update policy and binding have a fixed name reserved for them, so an
+// existing object with that name is adopted even when it lacks the managed-resource label: it
+// is updated in place, not deleted and created again, so the name is never left unenforced.
+// An object with any other name that lacks the label is reported and left unchanged.
 func ensureWritePolicyObject[T client.Object](ctx context.Context, r *AdmissionPolicyReconciler, desired T, newObject func() T, kind string,
 	specModified func(desired, existing T) bool, setSpec func(dst, src T)) error {
 	key := client.ObjectKeyFromObject(desired)
@@ -139,8 +145,6 @@ func ensureWritePolicyObject[T client.Object](ctx context.Context, r *AdmissionP
 			return common.FromClientError(err, "failed to create %s %q", kind, key.Name)
 		}
 		r.log.V(1).Info("object was created concurrently, reconciling the existing object", "kind", kind, "name", key.Name)
-	case !isOperatorManaged(existing):
-		return unmanagedObjectError(kind, key.Name)
 	case inSync(existing):
 		return nil
 	}
@@ -151,11 +155,15 @@ func ensureWritePolicyObject[T client.Object](ctx context.Context, r *AdmissionP
 		if err := r.apiReader.Get(ctx, key, current); err != nil {
 			return err
 		}
-		if !isOperatorManaged(current) {
-			return unmanagedObjectError(kind, key.Name)
-		}
 		if inSync(current) {
 			return nil
+		}
+		if !isOperatorManaged(current) {
+			if key.Name != IstioCSRWritePolicyName {
+				return unmanagedObjectError(kind, key.Name)
+			}
+			r.log.Info("adopting existing object without the managed-resource label and replacing its spec",
+				"kind", kind, "name", key.Name)
 		}
 		setSpec(current, desired)
 		current.SetLabels(mergeLabels(current.GetLabels(), desired.GetLabels()))
@@ -179,8 +187,8 @@ func ensureWritePolicyObject[T client.Object](ctx context.Context, r *AdmissionP
 
 // removeWritePolicy deletes the binding first so the policy stops being enforced, then the
 // policy. The operator cache holds only objects with the managed-resource label, so objects
-// with the same name that lack it are not seen and are left in place; the label is checked
-// again before deleting.
+// with the same name that lack it, including a policy or binding the operator has not adopted
+// yet, are not seen and are left in place; the label is checked again before deleting.
 func (r *AdmissionPolicyReconciler) removeWritePolicy(ctx context.Context) error {
 	if err := r.deleteManagedObject(ctx, &admissionregistrationv1.ValidatingAdmissionPolicyBinding{}, validatingAdmissionPolicyBindingKind); err != nil {
 		return err
@@ -201,7 +209,17 @@ func (r *AdmissionPolicyReconciler) deleteManagedObject(ctx context.Context, obj
 		r.log.Info("not deleting object that is not managed by the operator", "kind", kind, "name", key.Name)
 		return nil
 	}
-	if err := r.Delete(ctx, obj); err != nil && !apierrors.IsNotFound(err) {
+	// The cached copy can be stale. The preconditions make the API server refuse the delete
+	// when the object changed since it was cached, for example when the managed-resource label
+	// was just removed, so the decision is made again after the cache catches up.
+	var preconditions client.Preconditions
+	if uid := obj.GetUID(); uid != "" {
+		preconditions.UID = &uid
+	}
+	if resourceVersion := obj.GetResourceVersion(); resourceVersion != "" {
+		preconditions.ResourceVersion = &resourceVersion
+	}
+	if err := r.Delete(ctx, obj, preconditions); err != nil && !apierrors.IsNotFound(err) {
 		return common.FromClientError(err, "failed to delete %s %q", kind, key.Name)
 	}
 	r.log.V(1).Info("deleted object", "kind", kind, "name", key.Name)

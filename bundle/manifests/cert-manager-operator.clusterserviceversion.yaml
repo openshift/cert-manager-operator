@@ -527,7 +527,7 @@ spec:
           - admissionregistration.k8s.io
           resourceNames:
           - cert-manager-istio-csr-configmap-create
-          - cert-manager-istiocsr-cluster-admin-writes
+          - cert-manager-istiocsr-placement
           resources:
           - validatingadmissionpolicies
           - validatingadmissionpolicybindings

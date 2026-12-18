@@ -3,6 +3,7 @@ package istiocsr
 import (
 	"context"
 	"fmt"
+	"maps"
 	"testing"
 
 	"github.com/go-logr/logr/testr"
@@ -14,6 +15,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apiserver/pkg/authentication/serviceaccount"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -26,12 +29,14 @@ var (
 	bindingResource = schema.GroupResource{Group: "admissionregistration.k8s.io", Resource: "validatingadmissionpolicybindings"}
 )
 
-// writePolicyFakeState holds the live IstioCSR write policy and binding. The cache view
-// (Exists) returns only objects with the managed-resource label, as the operator cache does;
-// direct reads return every object.
+// writePolicyFakeState holds the live IstioCSR write policy and binding, and policy objects
+// with other names. The cache view (Exists) returns only objects with the managed-resource
+// label, as the operator cache does; direct reads return every object.
 type writePolicyFakeState struct {
 	policy  *admissionregistrationv1.ValidatingAdmissionPolicy
 	binding *admissionregistrationv1.ValidatingAdmissionPolicyBinding
+	// others holds policies and bindings with other names, keyed by policyObjectKey.
+	others map[string]client.Object
 
 	// conflicts is the number of Update calls that fail with a conflict before succeeding.
 	conflicts int
@@ -50,9 +55,18 @@ type writePolicyFakeState struct {
 	created        []client.Object
 	updated        []client.Object
 	deleted        []client.Object
+	// deletePreconditions holds the preconditions of each Delete call, in order.
+	deletePreconditions []metav1.Preconditions
 }
 
-func (s *writePolicyFakeState) lookup(obj client.Object) client.Object {
+func policyObjectKey(obj client.Object, name string) string {
+	return fmt.Sprintf("%T/%s", obj, name)
+}
+
+func (s *writePolicyFakeState) lookup(obj client.Object, name string) client.Object {
+	if name != IstioCSRWritePolicyName {
+		return s.others[policyObjectKey(obj, name)]
+	}
 	switch obj.(type) {
 	case *admissionregistrationv1.ValidatingAdmissionPolicy:
 		if s.policy != nil {
@@ -67,6 +81,17 @@ func (s *writePolicyFakeState) lookup(obj client.Object) client.Object {
 }
 
 func (s *writePolicyFakeState) store(obj client.Object) {
+	if obj.GetName() != IstioCSRWritePolicyName {
+		if s.others == nil {
+			s.others = map[string]client.Object{}
+		}
+		stored, ok := obj.DeepCopyObject().(client.Object)
+		if !ok {
+			panic(fmt.Sprintf("unsupported object type %T", obj))
+		}
+		s.others[policyObjectKey(obj, obj.GetName())] = stored
+		return
+	}
 	switch o := obj.(type) {
 	case *admissionregistrationv1.ValidatingAdmissionPolicy:
 		s.policy = o.DeepCopy()
@@ -92,8 +117,8 @@ func notFoundFor(obj client.Object, name string) error {
 }
 
 func (s *writePolicyFakeState) install(m *fakes.FakeCtrlClient) {
-	m.ExistsCalls(func(_ context.Context, _ types.NamespacedName, obj client.Object) (bool, error) {
-		live := s.lookup(obj)
+	m.ExistsCalls(func(_ context.Context, key types.NamespacedName, obj client.Object) (bool, error) {
+		live := s.lookup(obj, key.Name)
 		if live == nil || !isOperatorManaged(live) {
 			return false, nil
 		}
@@ -106,7 +131,7 @@ func (s *writePolicyFakeState) install(m *fakes.FakeCtrlClient) {
 			s.store(s.createdConcurrently)
 			s.createdConcurrently = nil
 		}
-		if s.lookup(obj) != nil {
+		if s.lookup(obj, obj.GetName()) != nil {
 			return apierrors.NewAlreadyExists(policyResource, obj.GetName())
 		}
 		s.created = append(s.created, obj)
@@ -122,8 +147,15 @@ func (s *writePolicyFakeState) install(m *fakes.FakeCtrlClient) {
 		s.store(obj)
 		return nil
 	})
-	m.DeleteCalls(func(_ context.Context, obj client.Object, _ ...client.DeleteOption) error {
+	m.DeleteCalls(func(_ context.Context, obj client.Object, opts ...client.DeleteOption) error {
 		s.deleted = append(s.deleted, obj)
+		deleteOptions := &client.DeleteOptions{}
+		deleteOptions.ApplyOptions(opts)
+		if deleteOptions.Preconditions != nil {
+			s.deletePreconditions = append(s.deletePreconditions, *deleteOptions.Preconditions)
+		} else {
+			s.deletePreconditions = append(s.deletePreconditions, metav1.Preconditions{})
+		}
 		if s.deleteErr != nil && (s.deleteErrFor == nil || s.deleteErrFor(obj)) {
 			return s.deleteErr
 		}
@@ -137,7 +169,7 @@ func (s *writePolicyFakeState) reader() objectReader {
 		if s.readErr != nil {
 			return s.readErr
 		}
-		live := s.lookup(obj)
+		live := s.lookup(obj, key.Name)
 		if live == nil {
 			return notFoundFor(obj, key.Name)
 		}
@@ -146,22 +178,127 @@ func (s *writePolicyFakeState) reader() objectReader {
 	})
 }
 
-func testAdmissionPolicyReconciler(t *testing.T, m *fakes.FakeCtrlClient, reader objectReader, disabled bool) *AdmissionPolicyReconciler {
+// testAdmissionPolicyReconciler returns a reconciler with the opt-outs from config, for a
+// cluster that serves the admission policy API.
+func testAdmissionPolicyReconciler(t *testing.T, m *fakes.FakeCtrlClient, reader objectReader, config AdmissionPolicyConfig) *AdmissionPolicyReconciler {
 	t.Helper()
+	config.APIAvailable = true
+	config.OperatorUsername = testOperatorUsername
 	return &AdmissionPolicyReconciler{
 		CtrlClient: m,
 		log:        testr.New(t),
 		apiReader:  reader,
-		config: AdmissionPolicyConfig{
-			APIAvailable:        true,
-			WritePolicyDisabled: disabled,
-			OperatorUsername:    testOperatorUsername,
-		},
+		config:     config,
 	}
 }
 
 func desiredWritePolicy() *admissionregistrationv1.ValidatingAdmissionPolicy {
 	return istioCSRWritePolicyObject(testOperatorUsername)
+}
+
+// manualPlacementPolicy returns a synthetic policy with the IstioCSR write policy name, as a
+// cluster administrator might create by hand: it has none of the operator labels, limits
+// IstioCSR to one hardcoded namespace and uses settings the operator does not set.
+func manualPlacementPolicy() *admissionregistrationv1.ValidatingAdmissionPolicy {
+	return &admissionregistrationv1.ValidatingAdmissionPolicy{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            IstioCSRWritePolicyName,
+			UID:             "manual-policy-uid",
+			ResourceVersion: "11",
+			Labels:          map[string]string{"example.com/team": "platform"},
+			Annotations:     map[string]string{"example.com/note": "created by hand"},
+		},
+		Spec: admissionregistrationv1.ValidatingAdmissionPolicySpec{
+			FailurePolicy: ptr.To(admissionregistrationv1.Ignore),
+			ParamKind:     &admissionregistrationv1.ParamKind{APIVersion: "v1", Kind: "ConfigMap"},
+			MatchConstraints: &admissionregistrationv1.MatchResources{
+				ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{
+					namedRule([]admissionregistrationv1.OperationType{admissionregistrationv1.Create},
+						"operator.openshift.io", "istiocsrs", admissionregistrationv1.NamespacedScope),
+				},
+			},
+			Validations: []admissionregistrationv1.Validation{{Expression: "object.metadata.namespace == 'istio-system'"}},
+		},
+	}
+}
+
+// manualPlacementBinding returns a synthetic binding with the IstioCSR write policy name and
+// none of the operator labels, whose spec differs from the operator's in every field.
+func manualPlacementBinding() *admissionregistrationv1.ValidatingAdmissionPolicyBinding {
+	return &admissionregistrationv1.ValidatingAdmissionPolicyBinding{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            IstioCSRWritePolicyName,
+			UID:             "manual-binding-uid",
+			ResourceVersion: "12",
+		},
+		Spec: admissionregistrationv1.ValidatingAdmissionPolicyBindingSpec{
+			PolicyName:        "example-other-policy",
+			ValidationActions: []admissionregistrationv1.ValidationAction{admissionregistrationv1.Warn, admissionregistrationv1.Audit},
+			ParamRef: &admissionregistrationv1.ParamRef{
+				Name:                    "example-params",
+				Namespace:               "istio-system",
+				ParameterNotFoundAction: ptr.To(admissionregistrationv1.DenyAction),
+			},
+			MatchResources: &admissionregistrationv1.MatchResources{
+				NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"kubernetes.io/metadata.name": "istio-system"}},
+			},
+		},
+	}
+}
+
+// configMapPolicyObjects returns the ConfigMap create policy and binding keyed for
+// writePolicyFakeState.others, with the labels the IstioCSR reconcile sets when managed is true
+// and without any labels otherwise.
+func configMapPolicyObjects(managed bool) map[string]client.Object {
+	labels := map[string]string{common.ManagedResourceLabelKey: RequestEnqueueLabelValue, istiocsrNamespaceMappingLabelName: testIstioCSRNamespace}
+	if !managed {
+		labels = nil
+	}
+	policy := configMapCreatePolicyObject(serviceaccount.MakeUsername(testIstioCSRNamespace, operandServiceAccountName()), labels)
+	binding := configMapCreatePolicyBindingObject(labels)
+	return map[string]client.Object{
+		policyObjectKey(policy, ConfigMapCreatePolicyName):  policy,
+		policyObjectKey(binding, ConfigMapCreatePolicyName): binding,
+	}
+}
+
+// unrelatedPolicyObjects returns a managed and an unlabeled policy with other names, which the
+// reconciler must never change.
+func unrelatedPolicyObjects() map[string]client.Object {
+	managed := desiredWritePolicy()
+	managed.Name = "example-unrelated-managed"
+	unlabeled := manualPlacementPolicy()
+	unlabeled.Name = "example-unrelated-unlabeled"
+	return map[string]client.Object{
+		policyObjectKey(managed, managed.Name):     managed,
+		policyObjectKey(unlabeled, unlabeled.Name): unlabeled,
+	}
+}
+
+// withObjects returns the union of the object maps.
+func withObjects(objectSets ...map[string]client.Object) map[string]client.Object {
+	merged := map[string]client.Object{}
+	for _, set := range objectSets {
+		maps.Copy(merged, set)
+	}
+	return merged
+}
+
+// objectNames returns the policyObjectKey of each object, in order.
+func objectNames(objs []client.Object) []string {
+	names := make([]string, 0, len(objs))
+	for _, obj := range objs {
+		names = append(names, policyObjectKey(obj, obj.GetName()))
+	}
+	return names
+}
+
+func policyID(name string) string {
+	return policyObjectKey(&admissionregistrationv1.ValidatingAdmissionPolicy{}, name)
+}
+
+func bindingID(name string) string {
+	return policyObjectKey(&admissionregistrationv1.ValidatingAdmissionPolicyBinding{}, name)
 }
 
 func TestAdmissionPolicyReconcile(t *testing.T) {
@@ -172,7 +309,7 @@ func TestAdmissionPolicyReconcile(t *testing.T) {
 
 	tests := []struct {
 		name       string
-		disabled   bool
+		config     AdmissionPolicyConfig
 		state      func() *writePolicyFakeState
 		preReq     func(*fakes.FakeCtrlClient)
 		wantErr    string
@@ -292,14 +429,104 @@ func TestAdmissionPolicyReconcile(t *testing.T) {
 			},
 		},
 		{
-			name: "same-named policy without the managed label is reported and left unchanged",
+			name: "same-named policy without the managed label is adopted with an update",
 			state: func() *writePolicyFakeState {
 				return &writePolicyFakeState{policy: unlabeled(desiredWritePolicy()).(*admissionregistrationv1.ValidatingAdmissionPolicy)}
 			},
-			wantErr: "not changing validatingadmissionpolicy cert-manager-istiocsr-cluster-admin-writes that is not managed by the operator",
 			postAssert: func(t *testing.T, s *writePolicyFakeState) {
-				assert.Zero(t, s.createAttempts, "the direct read must find the object before any create")
+				assert.Equal(t, []string{bindingID(IstioCSRWritePolicyName)}, objectNames(s.created),
+					"the direct read must find the policy, so only the absent binding is created")
+				assert.Equal(t, 1, s.createAttempts)
+				assert.Empty(t, s.deleted)
+				require.Len(t, s.updated, 1, "only the labels differ, so only the policy is updated")
+				assert.True(t, isOperatorManaged(s.policy))
+				assert.True(t, labelsContain(s.policy.Labels, controllerDefaultResourceLabels))
+			},
+		},
+		{
+			name: "unlabeled policy and binding with a different spec are adopted in place",
+			state: func() *writePolicyFakeState {
+				return &writePolicyFakeState{policy: manualPlacementPolicy(), binding: manualPlacementBinding()}
+			},
+			postAssert: func(t *testing.T, s *writePolicyFakeState) {
+				assert.Zero(t, s.createAttempts, "adopted objects are updated, never created again")
+				assert.Empty(t, s.deleted, "adopted objects are updated, never deleted")
+				require.Len(t, s.updated, 2)
+				_, ok := s.updated[0].(*admissionregistrationv1.ValidatingAdmissionPolicy)
+				assert.True(t, ok, "the policy must be updated before the binding, got %T", s.updated[0])
+
+				assert.Equal(t, desiredWritePolicy().Spec, s.policy.Spec, "the hardcoded namespace check is replaced")
+				assert.Equal(t, types.UID("manual-policy-uid"), s.policy.UID)
+				assert.Equal(t, "11", s.policy.ResourceVersion, "the update must carry the live resourceVersion")
+				assert.True(t, labelsContain(s.policy.Labels, controllerDefaultResourceLabels))
+				assert.Equal(t, "platform", s.policy.Labels["example.com/team"], "unrelated labels are kept")
+				assert.Equal(t, "created by hand", s.policy.Annotations["example.com/note"], "annotations are kept")
+
+				assert.Equal(t, istioCSRWritePolicyBindingObject().Spec, s.binding.Spec)
+				assert.Equal(t, IstioCSRWritePolicyName, s.binding.Spec.PolicyName)
+				assert.Nil(t, s.binding.Spec.ParamRef)
+				assert.Nil(t, s.binding.Spec.MatchResources)
+				assert.Equal(t, types.UID("manual-binding-uid"), s.binding.UID)
+				assert.Equal(t, "12", s.binding.ResourceVersion)
+				assert.True(t, labelsContain(s.binding.Labels, controllerDefaultResourceLabels))
+			},
+		},
+		{
+			name: "adoption conflict is retried with a fresh read",
+			state: func() *writePolicyFakeState {
+				return &writePolicyFakeState{policy: manualPlacementPolicy(), binding: istioCSRWritePolicyBindingObject(), conflicts: 1}
+			},
+			postAssert: func(t *testing.T, s *writePolicyFakeState) {
+				require.Len(t, s.updated, 1)
+				assert.Equal(t, desiredWritePolicy().Spec, s.policy.Spec)
+				assert.True(t, isOperatorManaged(s.policy))
+				assert.Equal(t, 3, s.directReads, "the cache miss and each update attempt must read the object directly")
+			},
+		},
+		{
+			name: "unlabeled binding is adopted in place while the policy is already managed",
+			state: func() *writePolicyFakeState {
+				return &writePolicyFakeState{policy: desiredWritePolicy(), binding: manualPlacementBinding()}
+			},
+			postAssert: func(t *testing.T, s *writePolicyFakeState) {
+				assert.Equal(t, []string{bindingID(IstioCSRWritePolicyName)}, objectNames(s.updated))
+				assert.Zero(t, s.createAttempts)
+				assert.Empty(t, s.deleted)
+				assert.Equal(t, istioCSRWritePolicyBindingObject().Spec, s.binding.Spec)
+				assert.Equal(t, types.UID("manual-binding-uid"), s.binding.UID)
+				assert.True(t, isOperatorManaged(s.binding))
+			},
+		},
+		{
+			name: "objects with other names are never changed",
+			state: func() *writePolicyFakeState {
+				return &writePolicyFakeState{others: withObjects(unrelatedPolicyObjects(), configMapPolicyObjects(false))}
+			},
+			postAssert: func(t *testing.T, s *writePolicyFakeState) {
+				assert.Equal(t, []string{
+					policyID(IstioCSRWritePolicyName),
+					bindingID(IstioCSRWritePolicyName),
+				}, objectNames(s.created))
 				assert.Empty(t, s.updated)
+				assert.Empty(t, s.deleted)
+				assert.Equal(t, withObjects(unrelatedPolicyObjects(), configMapPolicyObjects(false)), s.others)
+			},
+		},
+		{
+			name: "managed configmap create policy is left to the istiocsr reconcile while enabled",
+			state: func() *writePolicyFakeState {
+				drifted := configMapPolicyObjects(true)
+				for _, obj := range drifted {
+					if policy, ok := obj.(*admissionregistrationv1.ValidatingAdmissionPolicy); ok {
+						policy.Spec.Validations[0].Expression = "true"
+					}
+				}
+				return &writePolicyFakeState{policy: desiredWritePolicy(), binding: istioCSRWritePolicyBindingObject(), others: drifted}
+			},
+			postAssert: func(t *testing.T, s *writePolicyFakeState) {
+				assert.Empty(t, s.created)
+				assert.Empty(t, s.updated)
+				assert.Empty(t, s.deleted)
 			},
 		},
 		{
@@ -319,7 +546,7 @@ func TestAdmissionPolicyReconcile(t *testing.T) {
 			state: func() *writePolicyFakeState {
 				return &writePolicyFakeState{readErr: errTestClient}
 			},
-			wantErr: `failed to check if validatingadmissionpolicy "cert-manager-istiocsr-cluster-admin-writes" exists: test client error`,
+			wantErr: `failed to check if validatingadmissionpolicy "cert-manager-istiocsr-placement" exists: test client error`,
 			postAssert: func(t *testing.T, s *writePolicyFakeState) {
 				assert.Zero(t, s.createAttempts)
 			},
@@ -330,7 +557,7 @@ func TestAdmissionPolicyReconcile(t *testing.T) {
 			preReq: func(m *fakes.FakeCtrlClient) {
 				m.CreateReturns(errTestClient)
 			},
-			wantErr: `failed to create validatingadmissionpolicy "cert-manager-istiocsr-cluster-admin-writes": test client error`,
+			wantErr: `failed to create validatingadmissionpolicy "cert-manager-istiocsr-placement": test client error`,
 		},
 		{
 			name:  "lookup error is returned",
@@ -338,7 +565,7 @@ func TestAdmissionPolicyReconcile(t *testing.T) {
 			preReq: func(m *fakes.FakeCtrlClient) {
 				m.ExistsReturns(false, errTestClient)
 			},
-			wantErr: `failed to check if validatingadmissionpolicy "cert-manager-istiocsr-cluster-admin-writes" exists: test client error`,
+			wantErr: `failed to check if validatingadmissionpolicy "cert-manager-istiocsr-placement" exists: test client error`,
 		},
 		{
 			name: "update error is returned",
@@ -350,11 +577,11 @@ func TestAdmissionPolicyReconcile(t *testing.T) {
 			preReq: func(m *fakes.FakeCtrlClient) {
 				m.UpdateReturns(errTestClient)
 			},
-			wantErr: `failed to restore validatingadmissionpolicy "cert-manager-istiocsr-cluster-admin-writes": test client error`,
+			wantErr: `failed to restore validatingadmissionpolicy "cert-manager-istiocsr-placement": test client error`,
 		},
 		{
-			name:     "disabled policy removes managed binding and then policy",
-			disabled: true,
+			name:   "disabled policy removes managed binding and then policy",
+			config: AdmissionPolicyConfig{WritePolicyDisabled: true},
 			state: func() *writePolicyFakeState {
 				return &writePolicyFakeState{policy: desiredWritePolicy(), binding: istioCSRWritePolicyBindingObject()}
 			},
@@ -369,17 +596,38 @@ func TestAdmissionPolicyReconcile(t *testing.T) {
 			},
 		},
 		{
-			name:     "disabled policy with nothing installed is a no-op",
-			disabled: true,
-			state:    func() *writePolicyFakeState { return &writePolicyFakeState{} },
+			name:   "disabled policy deletes managed objects with preconditions from the cached copy",
+			config: AdmissionPolicyConfig{WritePolicyDisabled: true},
+			state: func() *writePolicyFakeState {
+				policy, binding := desiredWritePolicy(), istioCSRWritePolicyBindingObject()
+				for _, obj := range []client.Object{policy, binding} {
+					obj.SetUID(types.UID("uid-" + fmt.Sprintf("%T", obj)))
+					obj.SetResourceVersion("41")
+				}
+				return &writePolicyFakeState{policy: policy, binding: binding}
+			},
+			postAssert: func(t *testing.T, s *writePolicyFakeState) {
+				require.Len(t, s.deletePreconditions, 2)
+				for i, obj := range s.deleted {
+					assert.Equal(t, metav1.Preconditions{
+						UID:             ptr.To(types.UID("uid-" + fmt.Sprintf("%T", obj))),
+						ResourceVersion: ptr.To("41"),
+					}, s.deletePreconditions[i], "a delete must not remove an object that changed since it was cached")
+				}
+			},
+		},
+		{
+			name:   "disabled policy with nothing installed is a no-op",
+			config: AdmissionPolicyConfig{WritePolicyDisabled: true},
+			state:  func() *writePolicyFakeState { return &writePolicyFakeState{} },
 			postAssert: func(t *testing.T, s *writePolicyFakeState) {
 				assert.Empty(t, s.deleted)
 				assert.Empty(t, s.created)
 			},
 		},
 		{
-			name:     "disabled policy does not see objects without the managed label",
-			disabled: true,
+			name:   "disabled policy does not see objects without the managed label",
+			config: AdmissionPolicyConfig{WritePolicyDisabled: true},
 			state: func() *writePolicyFakeState {
 				return &writePolicyFakeState{
 					policy:  unlabeled(desiredWritePolicy()).(*admissionregistrationv1.ValidatingAdmissionPolicy),
@@ -391,8 +639,22 @@ func TestAdmissionPolicyReconcile(t *testing.T) {
 			},
 		},
 		{
-			name:     "disabled policy tolerates objects deleted concurrently",
-			disabled: true,
+			name:   "disabled policy neither adopts nor removes a hand-made policy and binding",
+			config: AdmissionPolicyConfig{WritePolicyDisabled: true},
+			state: func() *writePolicyFakeState {
+				return &writePolicyFakeState{policy: manualPlacementPolicy(), binding: manualPlacementBinding()}
+			},
+			postAssert: func(t *testing.T, s *writePolicyFakeState) {
+				assert.Empty(t, s.deleted)
+				assert.Empty(t, s.updated)
+				assert.Zero(t, s.createAttempts)
+				assert.Equal(t, manualPlacementPolicy(), s.policy)
+				assert.Equal(t, manualPlacementBinding(), s.binding)
+			},
+		},
+		{
+			name:   "disabled policy tolerates objects deleted concurrently",
+			config: AdmissionPolicyConfig{WritePolicyDisabled: true},
 			state: func() *writePolicyFakeState {
 				return &writePolicyFakeState{
 					policy: desiredWritePolicy(), binding: istioCSRWritePolicyBindingObject(),
@@ -404,16 +666,16 @@ func TestAdmissionPolicyReconcile(t *testing.T) {
 			},
 		},
 		{
-			name:     "disabled policy delete error is returned",
-			disabled: true,
+			name:   "disabled policy delete error is returned",
+			config: AdmissionPolicyConfig{WritePolicyDisabled: true},
 			state: func() *writePolicyFakeState {
 				return &writePolicyFakeState{policy: desiredWritePolicy(), binding: istioCSRWritePolicyBindingObject(), deleteErr: errTestClient}
 			},
-			wantErr: `failed to delete validatingadmissionpolicybinding "cert-manager-istiocsr-cluster-admin-writes": test client error`,
+			wantErr: `failed to delete validatingadmissionpolicybinding "cert-manager-istiocsr-placement": test client error`,
 		},
 		{
-			name:     "disabled policy delete error is returned after the binding is removed",
-			disabled: true,
+			name:   "disabled policy delete error is returned after the binding is removed",
+			config: AdmissionPolicyConfig{WritePolicyDisabled: true},
 			state: func() *writePolicyFakeState {
 				return &writePolicyFakeState{
 					policy: desiredWritePolicy(), binding: istioCSRWritePolicyBindingObject(), deleteErr: errTestClient,
@@ -423,7 +685,7 @@ func TestAdmissionPolicyReconcile(t *testing.T) {
 					},
 				}
 			},
-			wantErr: `failed to delete validatingadmissionpolicy "cert-manager-istiocsr-cluster-admin-writes": test client error`,
+			wantErr: `failed to delete validatingadmissionpolicy "cert-manager-istiocsr-placement": test client error`,
 		},
 	}
 	for _, tt := range tests {
@@ -434,7 +696,7 @@ func TestAdmissionPolicyReconcile(t *testing.T) {
 			if tt.preReq != nil {
 				tt.preReq(mock)
 			}
-			r := testAdmissionPolicyReconciler(t, mock, state.reader(), tt.disabled)
+			r := testAdmissionPolicyReconciler(t, mock, state.reader(), tt.config)
 			_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: IstioCSRWritePolicyName}})
 			if tt.wantErr != "" {
 				require.Error(t, err)
@@ -447,4 +709,59 @@ func TestAdmissionPolicyReconcile(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestAdmissionPolicyReconcileAdoptionIsIdempotent checks that a hand-made policy and binding
+// with the IstioCSR write policy name are updated once and then left alone, and that objects
+// with other names are never changed.
+func TestAdmissionPolicyReconcileAdoptionIsIdempotent(t *testing.T) {
+	mock := &fakes.FakeCtrlClient{}
+	state := &writePolicyFakeState{
+		policy:  manualPlacementPolicy(),
+		binding: manualPlacementBinding(),
+		others:  withObjects(unrelatedPolicyObjects(), configMapPolicyObjects(false)),
+	}
+	state.install(mock)
+	r := testAdmissionPolicyReconciler(t, mock, state.reader(), AdmissionPolicyConfig{})
+	request := ctrl.Request{NamespacedName: types.NamespacedName{Name: IstioCSRWritePolicyName}}
+
+	_, err := r.Reconcile(context.Background(), request)
+	require.NoError(t, err)
+	require.Len(t, state.updated, 2, "the first reconcile adopts the policy and the binding")
+
+	for range 2 {
+		_, err = r.Reconcile(context.Background(), request)
+		require.NoError(t, err)
+	}
+	assert.Len(t, state.updated, 2, "adopted objects in the desired state are not updated again")
+	assert.Zero(t, state.createAttempts)
+	assert.Empty(t, state.deleted)
+	assert.Equal(t, withObjects(unrelatedPolicyObjects(), configMapPolicyObjects(false)), state.others)
+}
+
+// TestEnsureWritePolicyObjectAdoptsOnlyTheReservedName checks that an object without the
+// managed-resource label is adopted only under the IstioCSR write policy name.
+func TestEnsureWritePolicyObjectAdoptsOnlyTheReservedName(t *testing.T) {
+	const otherName = "example-other-name"
+	unlabeledPolicy := manualPlacementPolicy()
+	unlabeledPolicy.Name = otherName
+	mock := &fakes.FakeCtrlClient{}
+	state := &writePolicyFakeState{others: map[string]client.Object{policyID(otherName): unlabeledPolicy}}
+	state.install(mock)
+	r := testAdmissionPolicyReconciler(t, mock, state.reader(), AdmissionPolicyConfig{})
+
+	desired := desiredWritePolicy()
+	desired.Name = otherName
+	err := ensureWritePolicyObject(context.Background(), r, desired,
+		func() *admissionregistrationv1.ValidatingAdmissionPolicy {
+			return &admissionregistrationv1.ValidatingAdmissionPolicy{}
+		},
+		validatingAdmissionPolicyKind, admissionPolicySpecModified,
+		func(dst, src *admissionregistrationv1.ValidatingAdmissionPolicy) { dst.Spec = *src.Spec.DeepCopy() })
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "not changing validatingadmissionpolicy example-other-name that is not managed by the operator")
+	assert.True(t, common.IsRetryRequiredError(err))
+	assert.Empty(t, state.updated)
+	assert.Zero(t, state.createAttempts)
+	assert.Equal(t, unlabeledPolicy, state.others[policyID(otherName)])
 }

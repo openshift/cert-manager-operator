@@ -20,8 +20,11 @@ import (
 // RBAC marker in controller.go; keep both in sync.
 const (
 	// IstioCSRWritePolicyName is the name of the ValidatingAdmissionPolicy and its binding that
-	// limit IstioCSR create and update requests to cluster administrators.
-	IstioCSRWritePolicyName = "cert-manager-istiocsr-cluster-admin-writes"
+	// limit IstioCSR create and update requests to cluster administrators. While the policy is
+	// enabled, the operator manages the policy and binding with this name even when they do not
+	// carry its labels: an existing object, for example one created by hand, is adopted and its
+	// spec replaced in place.
+	IstioCSRWritePolicyName = "cert-manager-istiocsr-placement"
 
 	// ConfigMapCreatePolicyName is the name of the ValidatingAdmissionPolicy and its binding that
 	// limit the ConfigMaps the istio-csr operand service account can create.
