@@ -15,8 +15,11 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/tools/record"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/go-logr/logr/testr"
 
@@ -42,13 +45,34 @@ var (
 
 type CertificateTweak func(*x509.Certificate)
 
+// readerFunc adapts a function to objectReader for tests.
+type readerFunc func(ctx context.Context, key client.ObjectKey, obj client.Object) error
+
+// Get implements objectReader.
+func (f readerFunc) Get(ctx context.Context, key client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
+	return f(ctx, key, obj)
+}
+
 func testReconciler(t *testing.T) *Reconciler {
-	return &Reconciler{
+	r := &Reconciler{
 		ctx:           context.Background(),
 		eventRecorder: record.NewFakeRecorder(100),
 		log:           testr.New(t),
 		scheme:        testutil.Scheme,
 	}
+	// By default the direct reader sees what the fake client's Exists reports, so the cache and
+	// the API server agree. Tests that model a cache miss replace apiReader.
+	r.apiReader = readerFunc(func(ctx context.Context, key client.ObjectKey, obj client.Object) error {
+		exists, err := r.Exists(ctx, key, obj)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			return apierrors.NewNotFound(schema.GroupResource{}, key.Name)
+		}
+		return nil
+	})
+	return r
 }
 
 func testIstioCSR() *v1alpha1.IstioCSR {
