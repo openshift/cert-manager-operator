@@ -81,12 +81,13 @@ func namespacedConfigMapRules() []rbacv1.PolicyRule {
 //
 // The selected namespaces are determined before any write. Stale grants are removed even when
 // a grant in a selected namespace fails, so access does not remain in namespaces the selector
-// no longer matches. Any failure is returned, which keeps the caller from narrowing the
-// ClusterRole until every selected namespace has its grant.
-func (r *Reconciler) createOrApplyNamespacedConfigMapRBAC(istiocsr *v1alpha1.IstioCSR, selector labels.Selector, serviceAccount string, resourceLabels map[string]string) error {
+// no longer matches. Grant failures and cleanup failures are returned separately: the caller
+// must not narrow the ClusterRole until every selected namespace has its grant, but may narrow
+// when only stale cleanup failed and still return the cleanup error for retry.
+func (r *Reconciler) createOrApplyNamespacedConfigMapRBAC(istiocsr *v1alpha1.IstioCSR, selector labels.Selector, serviceAccount string, resourceLabels map[string]string) (grantErr, cleanupErr error) {
 	namespaces, err := r.selectedDataPlaneNamespaces(selector)
 	if err != nil {
-		return err
+		return err, nil
 	}
 	if len(namespaces) == 0 {
 		r.eventRecorder.Eventf(istiocsr, corev1.EventTypeNormal, noNamespacesSelectedReason,
@@ -121,8 +122,7 @@ func (r *Reconciler) createOrApplyNamespacedConfigMapRBAC(istiocsr *v1alpha1.Ist
 			"namespace-scoped configmap role and rolebinding reconciled in %d namespace(s)", applied)
 	}
 
-	cleanupErr := r.deleteStaleNamespacedConfigMapRBAC(istiocsr, keep)
-	return joinReconcileErrors(append([]error{cleanupErr}, grantErrs...)...)
+	return joinReconcileErrors(grantErrs...), r.deleteStaleNamespacedConfigMapRBAC(istiocsr, keep)
 }
 
 // createOrApplyNamespacedConfigMapGrant creates or updates the ConfigMap Role and RoleBinding
@@ -248,11 +248,20 @@ func (r *Reconciler) deleteStaleNamespacedObject(istiocsr *v1alpha1.IstioCSR, ob
 		return nil
 	}
 	name := fmt.Sprintf("%s/%s", obj.GetNamespace(), obj.GetName())
-	// The UID precondition keeps a delete based on the cached list from removing a different
-	// object created under the same name in the meantime.
+	// UID and resourceVersion preconditions keep a delete based on the cached list from
+	// removing a different or updated object created under the same name in the meantime.
 	var opts []client.DeleteOption
-	if uid := obj.GetUID(); uid != "" {
-		opts = append(opts, client.Preconditions{UID: &uid})
+	uid := obj.GetUID()
+	rv := obj.GetResourceVersion()
+	if uid != "" || rv != "" {
+		preconditions := client.Preconditions{}
+		if uid != "" {
+			preconditions.UID = &uid
+		}
+		if rv != "" {
+			preconditions.ResourceVersion = &rv
+		}
+		opts = append(opts, preconditions)
 	}
 	if err := r.Delete(r.ctx, obj, opts...); err != nil && !apierrors.IsNotFound(err) {
 		return FromClientError(err, "failed to delete stale namespace-scoped configmap %s %s", kind, name)

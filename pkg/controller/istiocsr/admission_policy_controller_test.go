@@ -25,12 +25,16 @@ var (
 	bindingResource = schema.GroupResource{Group: "admissionregistration.k8s.io", Resource: "validatingadmissionpolicybindings"}
 )
 
-// writePolicyFakeState holds the live IstioCSR write policy and binding. The cache view
-// (Exists) returns only objects with the managed-resource label, as the operator cache does;
-// direct reads return every object.
+// writePolicyFakeState holds live admission policy objects. The cache view (Exists) returns
+// only objects with the managed-resource label, as the operator cache does; direct reads
+// return every object. Objects are keyed by name so write-policy and ConfigMap-create policy
+// can coexist in one fixture.
 type writePolicyFakeState struct {
 	policy  *admissionregistrationv1.ValidatingAdmissionPolicy
 	binding *admissionregistrationv1.ValidatingAdmissionPolicyBinding
+	// cmPolicy and cmBinding are the ConfigMap create policy objects when set.
+	cmPolicy  *admissionregistrationv1.ValidatingAdmissionPolicy
+	cmBinding *admissionregistrationv1.ValidatingAdmissionPolicyBinding
 
 	// conflicts is the number of Update calls that fail with a conflict before succeeding.
 	conflicts int
@@ -51,15 +55,41 @@ type writePolicyFakeState struct {
 	deleted        []client.Object
 }
 
-func (s *writePolicyFakeState) lookup(obj client.Object) client.Object {
+func (s *writePolicyFakeState) lookup(name string, obj client.Object) client.Object {
 	switch obj.(type) {
 	case *admissionregistrationv1.ValidatingAdmissionPolicy:
-		if s.policy != nil {
+		switch name {
+		case "", IstioCSRWritePolicyName:
+			if s.policy != nil {
+				return s.policy
+			}
+		case ConfigMapCreatePolicyName:
+			if s.cmPolicy != nil {
+				return s.cmPolicy
+			}
+		}
+		if s.policy != nil && s.policy.GetName() == name {
 			return s.policy
 		}
+		if s.cmPolicy != nil && s.cmPolicy.GetName() == name {
+			return s.cmPolicy
+		}
 	case *admissionregistrationv1.ValidatingAdmissionPolicyBinding:
-		if s.binding != nil {
+		switch name {
+		case "", IstioCSRWritePolicyName:
+			if s.binding != nil {
+				return s.binding
+			}
+		case ConfigMapCreatePolicyName:
+			if s.cmBinding != nil {
+				return s.cmBinding
+			}
+		}
+		if s.binding != nil && s.binding.GetName() == name {
 			return s.binding
+		}
+		if s.cmBinding != nil && s.cmBinding.GetName() == name {
+			return s.cmBinding
 		}
 	}
 	return nil
@@ -68,9 +98,19 @@ func (s *writePolicyFakeState) lookup(obj client.Object) client.Object {
 func (s *writePolicyFakeState) store(obj client.Object) {
 	switch o := obj.(type) {
 	case *admissionregistrationv1.ValidatingAdmissionPolicy:
-		s.policy = o.DeepCopy()
+		switch o.GetName() {
+		case ConfigMapCreatePolicyName:
+			s.cmPolicy = o.DeepCopy()
+		default:
+			s.policy = o.DeepCopy()
+		}
 	case *admissionregistrationv1.ValidatingAdmissionPolicyBinding:
-		s.binding = o.DeepCopy()
+		switch o.GetName() {
+		case ConfigMapCreatePolicyName:
+			s.cmBinding = o.DeepCopy()
+		default:
+			s.binding = o.DeepCopy()
+		}
 	}
 }
 
@@ -91,8 +131,8 @@ func notFoundFor(obj client.Object, name string) error {
 }
 
 func (s *writePolicyFakeState) install(m *fakes.FakeCtrlClient) {
-	m.ExistsCalls(func(_ context.Context, _ types.NamespacedName, obj client.Object) (bool, error) {
-		live := s.lookup(obj)
+	m.ExistsCalls(func(_ context.Context, key types.NamespacedName, obj client.Object) (bool, error) {
+		live := s.lookup(key.Name, obj)
 		if live == nil || !isOperatorManaged(live) {
 			return false, nil
 		}
@@ -105,7 +145,7 @@ func (s *writePolicyFakeState) install(m *fakes.FakeCtrlClient) {
 			s.store(s.createdConcurrently)
 			s.createdConcurrently = nil
 		}
-		if s.lookup(obj) != nil {
+		if s.lookup(obj.GetName(), obj) != nil {
 			return apierrors.NewAlreadyExists(policyResource, obj.GetName())
 		}
 		s.created = append(s.created, obj)
@@ -136,7 +176,7 @@ func (s *writePolicyFakeState) reader() objectReader {
 		if s.readErr != nil {
 			return s.readErr
 		}
-		live := s.lookup(obj)
+		live := s.lookup(key.Name, obj)
 		if live == nil {
 			return notFoundFor(obj, key.Name)
 		}
@@ -145,18 +185,23 @@ func (s *writePolicyFakeState) reader() objectReader {
 	})
 }
 
-func testAdmissionPolicyReconciler(t *testing.T, m *fakes.FakeCtrlClient, reader objectReader, disabled bool) *AdmissionPolicyReconciler {
+func testAdmissionPolicyReconciler(t *testing.T, m *fakes.FakeCtrlClient, reader objectReader, writeDisabled, cmDisabled bool) *AdmissionPolicyReconciler {
 	t.Helper()
 	return &AdmissionPolicyReconciler{
 		ctrlClient: m,
 		log:        testr.New(t),
 		apiReader:  reader,
 		config: AdmissionPolicyConfig{
-			APIAvailable:        true,
-			WritePolicyDisabled: disabled,
-			OperatorUsername:    testOperatorUsername,
+			APIAvailable:                  true,
+			WritePolicyDisabled:           writeDisabled,
+			ConfigMapCreatePolicyDisabled: cmDisabled,
+			OperatorUsername:              testOperatorUsername,
 		},
 	}
+}
+
+func desiredConfigMapCreatePolicy() *admissionregistrationv1.ValidatingAdmissionPolicy {
+	return configMapCreatePolicyObject("system:serviceaccount:"+testIstioCSRNamespace+":cert-manager-istio-csr", controllerDefaultResourceLabels)
 }
 
 func desiredWritePolicy() *admissionregistrationv1.ValidatingAdmissionPolicy {
@@ -172,6 +217,7 @@ func TestAdmissionPolicyReconcile(t *testing.T) {
 	tests := []struct {
 		name       string
 		disabled   bool
+		cmDisabled bool
 		state      func() *writePolicyFakeState
 		preReq     func(*fakes.FakeCtrlClient)
 		wantErr    string
@@ -424,6 +470,36 @@ func TestAdmissionPolicyReconcile(t *testing.T) {
 			},
 			wantErr: `failed to delete validatingadmissionpolicy "cert-manager-istiocsr-cluster-admin-writes": test client error`,
 		},
+		{
+			name:       "configmap create opt-out removes managed binding and then policy without an istiocsr",
+			cmDisabled: true,
+			state: func() *writePolicyFakeState {
+				return &writePolicyFakeState{
+					policy:    desiredWritePolicy(),
+					binding:   istioCSRWritePolicyBindingObject(),
+					cmPolicy:  desiredConfigMapCreatePolicy(),
+					cmBinding: configMapCreatePolicyBindingObject(controllerDefaultResourceLabels),
+				}
+			},
+			postAssert: func(t *testing.T, s *writePolicyFakeState) {
+				require.Len(t, s.deleted, 2)
+				assert.Equal(t, ConfigMapCreatePolicyName, s.deleted[0].GetName())
+				_, ok := s.deleted[0].(*admissionregistrationv1.ValidatingAdmissionPolicyBinding)
+				assert.True(t, ok, "configmap binding must be deleted first, got %T", s.deleted[0])
+				assert.Equal(t, ConfigMapCreatePolicyName, s.deleted[1].GetName())
+				_, ok = s.deleted[1].(*admissionregistrationv1.ValidatingAdmissionPolicy)
+				assert.True(t, ok, "configmap policy must be deleted second, got %T", s.deleted[1])
+				assert.Empty(t, s.created)
+			},
+		},
+		{
+			name:       "configmap create opt-out with nothing installed is a no-op",
+			cmDisabled: true,
+			state:      func() *writePolicyFakeState { return &writePolicyFakeState{} },
+			postAssert: func(t *testing.T, s *writePolicyFakeState) {
+				assert.Empty(t, s.deleted)
+			},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -433,7 +509,7 @@ func TestAdmissionPolicyReconcile(t *testing.T) {
 			if tt.preReq != nil {
 				tt.preReq(mock)
 			}
-			r := testAdmissionPolicyReconciler(t, mock, state.reader(), tt.disabled)
+			r := testAdmissionPolicyReconciler(t, mock, state.reader(), tt.disabled, tt.cmDisabled)
 			_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: IstioCSRWritePolicyName}})
 			if tt.wantErr != "" {
 				require.Error(t, err)

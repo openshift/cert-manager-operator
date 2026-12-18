@@ -8,7 +8,6 @@ import (
 
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apiserver/pkg/authentication/serviceaccount"
 	"k8s.io/utils/ptr"
@@ -271,35 +270,6 @@ func (r *Reconciler) createOrApplyConfigMapCreatePolicy(istiocsr *v1alpha1.Istio
 	binding := configMapCreatePolicyBindingObject(resourceLabels)
 	updateResourceLabelsWithIstioMapperLabels(binding, istiocsr.GetNamespace(), resourceLabels)
 	return r.createOrApplyClusterScopedObject(istiocsr, binding, &admissionregistrationv1.ValidatingAdmissionPolicyBinding{}, validatingAdmissionPolicyBindingKind)
-}
-
-// removeConfigMapCreatePolicy deletes the ConfigMap create binding first so the policy stops
-// being enforced, then the policy. Objects that lack the managed-resource label are left in place.
-func (r *Reconciler) removeConfigMapCreatePolicy() error {
-	if err := r.deleteManagedConfigMapCreatePolicyObject(&admissionregistrationv1.ValidatingAdmissionPolicyBinding{}, validatingAdmissionPolicyBindingKind); err != nil {
-		return err
-	}
-	return r.deleteManagedConfigMapCreatePolicyObject(&admissionregistrationv1.ValidatingAdmissionPolicy{}, validatingAdmissionPolicyKind)
-}
-
-func (r *Reconciler) deleteManagedConfigMapCreatePolicyObject(obj client.Object, kind string) error {
-	key := client.ObjectKey{Name: ConfigMapCreatePolicyName}
-	exists, err := r.Exists(r.ctx, key, obj)
-	if err != nil {
-		return FromClientError(err, "failed to check if %s %q exists", kind, key.Name)
-	}
-	if !exists {
-		return nil
-	}
-	if !isOperatorManaged(obj) {
-		r.log.Info("not deleting object that is not managed by the operator", "kind", kind, "name", key.Name)
-		return nil
-	}
-	if err := r.Delete(r.ctx, obj); err != nil && !apierrors.IsNotFound(err) {
-		return FromClientError(err, "failed to delete %s %q", kind, key.Name)
-	}
-	r.log.V(1).Info("deleted object", "kind", kind, "name", key.Name)
-	return nil
 }
 
 // createOrApplyClusterScopedObject creates or updates desired and records an event when it changed.

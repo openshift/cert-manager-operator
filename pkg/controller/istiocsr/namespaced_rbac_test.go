@@ -766,7 +766,7 @@ func TestCreateOrApplyRBACResourceNamespaceScopedConfigMaps(t *testing.T) {
 			},
 		},
 		{
-			name:     "a failed stale delete does not stop cleanup in other namespaces",
+			name:     "a failed stale delete does not stop cleanup in other namespaces and still narrows the clusterrole",
 			selector: testSelectorLabel + "=enabled",
 			state: func() *rbacFakeState {
 				firstRole, firstBinding := testNamespacedGrants("ns-disabled", testIstioCSRNamespace)
@@ -782,13 +782,12 @@ func TestCreateOrApplyRBACResourceNamespaceScopedConfigMaps(t *testing.T) {
 			postAssert: func(t *testing.T, s *rbacFakeState, _ []string) {
 				assert.Less(t, s.callIndex(t, "delete "+grantBinding("ns-unlabeled")), s.callIndex(t, "delete "+grantRole("ns-unlabeled")))
 				assert.NotContains(t, s.calls, "delete "+grantRole("ns-disabled"), "a Role is deleted only after its RoleBinding")
-				for _, call := range s.calls {
-					assert.NotContains(t, call, "ClusterRole")
-				}
+				narrowed := s.created[clusterRole].(*rbacv1.ClusterRole)
+				assert.Equal(t, clusterRoleRulesForNamespaceScopedConfigMaps(bindataClusterRoleRules(t)), narrowed.Rules)
 			},
 		},
 		{
-			name:     "stale grant delete error is returned",
+			name:     "stale grant delete error is returned after the clusterrole is narrowed",
 			selector: testSelectorLabel + "=enabled",
 			state: func() *rbacFakeState {
 				role, binding := testNamespacedGrants("ns-disabled", testIstioCSRNamespace)
@@ -800,6 +799,10 @@ func TestCreateOrApplyRBACResourceNamespaceScopedConfigMaps(t *testing.T) {
 				}
 			},
 			wantErr: "failed to delete stale namespace-scoped configmap rolebinding ns-disabled/cert-manager-istio-csr-configmap: test client error",
+			postAssert: func(t *testing.T, s *rbacFakeState, _ []string) {
+				narrowed := s.created[clusterRole].(*rbacv1.ClusterRole)
+				assert.Equal(t, clusterRoleRulesForNamespaceScopedConfigMaps(bindataClusterRoleRules(t)), narrowed.Rules)
+			},
 		},
 	}
 

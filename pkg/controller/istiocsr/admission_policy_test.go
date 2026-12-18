@@ -315,7 +315,6 @@ func TestReconcileIstioCSRDeploymentConfigMapCreatePolicy(t *testing.T) {
 		apiAvailable   bool
 		policyDisabled bool
 		wantCreates    []string
-		wantDeletes    []string
 	}{
 		{name: "api unavailable creates nothing"},
 		{
@@ -327,13 +326,9 @@ func TestReconcileIstioCSRDeploymentConfigMapCreatePolicy(t *testing.T) {
 			},
 		},
 		{
-			name:           "opt-out removes existing policy and binding",
+			name:           "opt-out skips create; AdmissionPolicyReconciler owns remove",
 			apiAvailable:   true,
 			policyDisabled: true,
-			wantDeletes: []string{
-				"*v1.ValidatingAdmissionPolicyBinding/" + ConfigMapCreatePolicyName,
-				"*v1.ValidatingAdmissionPolicy/" + ConfigMapCreatePolicyName,
-			},
 		},
 	}
 	for _, tt := range tests {
@@ -354,19 +349,6 @@ func TestReconcileIstioCSRDeploymentConfigMapCreatePolicy(t *testing.T) {
 				}
 				return nil
 			})
-			if tt.policyDisabled {
-				mock.ExistsCalls(func(_ context.Context, _ types.NamespacedName, obj client.Object) (bool, error) {
-					switch o := obj.(type) {
-					case *admissionregistrationv1.ValidatingAdmissionPolicy:
-						configMapCreatePolicyObject("system:serviceaccount:"+testIstioCSRNamespace+":cert-manager-istio-csr", controllerDefaultResourceLabels).DeepCopyInto(o)
-						return true, nil
-					case *admissionregistrationv1.ValidatingAdmissionPolicyBinding:
-						configMapCreatePolicyBindingObject(controllerDefaultResourceLabels).DeepCopyInto(o)
-						return true, nil
-					}
-					return false, nil
-				})
-			}
 			var policyCreates, policyDeletes []string
 			mock.CreateCalls(func(_ context.Context, obj client.Object, _ ...client.CreateOption) error {
 				switch obj.(type) {
@@ -386,7 +368,7 @@ func TestReconcileIstioCSRDeploymentConfigMapCreatePolicy(t *testing.T) {
 
 			require.NoError(t, r.reconcileIstioCSRDeployment(testIstioCSR(), true))
 			assert.Equal(t, tt.wantCreates, policyCreates)
-			assert.Equal(t, tt.wantDeletes, policyDeletes)
+			assert.Empty(t, policyDeletes)
 		})
 	}
 }
