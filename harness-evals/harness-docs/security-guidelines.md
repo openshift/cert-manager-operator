@@ -92,7 +92,13 @@ if effective.MinTLSVersion == configv1.VersionTLS13 {
 - Restore policy drift by replacing the whole spec with an update after a direct read
   (`ensureWritePolicyObject`, `createOrUpdateObject`); server-side apply keeps list entries owned
   by other field managers. Same-named objects without the managed-resource label are reported,
-  never taken over.
+  never taken over, with one exception: the IstioCSR write policy and binding
+  (`cert-manager-istiocsr-placement`) are adopted by exact name, in place, while that policy is
+  enabled. Removal on opt-out still deletes only labeled objects.
+- Opt-outs (`DISABLE_ISTIOCSR_ADMISSION_POLICY`, `DISABLE_ISTIOCSR_CONFIGMAP_ADMISSION_POLICY`,
+  `DISABLE_ISTIOCSR_NAMESPACED_CONFIGMAP_RBAC`) are read once at startup
+  (`pkg/operator/istiocsr_admission_policy.go`); each affects only its own feature, and a value
+  that is not a boolean keeps the protection on.
 
 ## Secrets Handling (TrustManager `secretTargets`)
 
