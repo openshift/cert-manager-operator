@@ -248,3 +248,11 @@ func getIstioCSRWritePolicy(ctx context.Context, clientset kubernetes.Interface)
 	_, bindingErr = clientset.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Get(ctx, istiocsr.IstioCSRWritePolicyName, metav1.GetOptions{})
 	return policyErr, bindingErr
 }
+
+// configMapCreatePolicyInstalled reports whether the operator-managed ConfigMap create policy
+// and binding both exist.
+func configMapCreatePolicyInstalled(ctx context.Context, clientset kubernetes.Interface) (bool, error) {
+	_, policyErr := clientset.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(ctx, istiocsr.ConfigMapCreatePolicyName, metav1.GetOptions{})
+	_, bindingErr := clientset.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Get(ctx, istiocsr.ConfigMapCreatePolicyName, metav1.GetOptions{})
+	return bothExist(policyErr, bindingErr)
+}
