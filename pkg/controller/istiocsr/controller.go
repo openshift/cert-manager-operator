@@ -181,12 +181,20 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 		WatchesMetadata(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(mapFunc), controllerWatchResourcePredicates).
 		Watches(&networkingv1.NetworkPolicy{}, handler.EnqueueRequestsFromMapFunc(mapFunc), controllerManagedResourcePredicates).
 		Watches(&certmanagerv1.Issuer{}, handler.EnqueueRequestsFromMapFunc(mapFunc), controllerWatchResourcePredicates).
-		Watches(&certmanagerv1.ClusterIssuer{}, handler.EnqueueRequestsFromMapFunc(mapFunc), controllerWatchResourcePredicates).
-		// Namespaces are not labeled by the controller; the default cache informer is used and
-		// the predicate keeps only events that can change the istioDataPlaneNamespaceSelector matches.
-		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.mapNamespaceToIstioCSR), builder.WithPredicates(namespaceSelectorWatchPredicate()))
+		Watches(&certmanagerv1.ClusterIssuer{}, handler.EnqueueRequestsFromMapFunc(mapFunc), controllerWatchResourcePredicates)
 
-	if r.admissionPolicy.APIAvailable {
+	// Namespaces are not labeled by the controller; the default cache informer is used and
+	// the predicate keeps only events that can change the istioDataPlaneNamespaceSelector matches.
+	// Skip the watch when namespace-scoped ConfigMap RBAC is disabled: grants are not reconciled
+	// from namespace label changes in that mode.
+	if !r.admissionPolicy.NamespacedRBACDisabled {
+		controllerBuilder = controllerBuilder.Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.mapNamespaceToIstioCSR), builder.WithPredicates(namespaceSelectorWatchPredicate()))
+	}
+
+	// VAP watches restore the ConfigMap create policy after drift. Skip them when that policy
+	// is disabled so deletes do not re-enqueue forever. Cache entries for these types stay
+	// keyed on APIAvailable only so cleanup can still use the labeled informer.
+	if r.admissionPolicy.APIAvailable && !r.admissionPolicy.ConfigMapCreatePolicyDisabled {
 		controllerBuilder = controllerBuilder.
 			Watches(&admissionregistrationv1.ValidatingAdmissionPolicy{}, handler.EnqueueRequestsFromMapFunc(mapFunc), controllerManagedResourcePredicates).
 			Watches(&admissionregistrationv1.ValidatingAdmissionPolicyBinding{}, handler.EnqueueRequestsFromMapFunc(mapFunc), controllerManagedResourcePredicates)
