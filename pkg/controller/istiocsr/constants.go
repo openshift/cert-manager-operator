@@ -80,6 +80,9 @@ const (
 	// will be of the form <istiocsr_namespace>/<istiocsr_instance-Name>.
 	istiocsrResourceWatchLabelValueFmt = "%s_%s"
 
+	// istioCARootCertConfigMapName is the name of the ConfigMap the istio-csr operand creates in data plane namespaces.
+	istioCARootCertConfigMapName = "istio-ca-root-cert"
+
 	// IstiocsrCAConfigMapName is the name of the configmap which is mounted in istiocsr container, containing the
 	// CA certificate configured in the secret referenced in the issuer.
 	IstiocsrCAConfigMapName = istiocsrCommonName + "-issuer-ca-copy"
