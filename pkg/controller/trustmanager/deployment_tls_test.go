@@ -311,6 +311,47 @@ func TestApplyClusterTLSProfile_adherence(t *testing.T) {
 	}
 }
 
+func TestApplyClusterTLSProfile_kindNotServedKeepsDefaultTLS(t *testing.T) {
+	t.Setenv(trustManagerImageNameEnvVarName, testImage)
+	r := testReconciler(t)
+	r.APIServerServed = false
+	// A served object must be ignored. Discovery already said the kind is absent,
+	// so reconcile keeps default TLS instead of reading APIServer.
+	r.CtrlClient = fakeCtrlClientWithAPIServer(&configv1.APIServer{
+		ObjectMeta: metav1.ObjectMeta{Name: tlsprofile.APIServerClusterName},
+		Spec: configv1.APIServerSpec{
+			TLSAdherence: configv1.TLSAdherencePolicyStrictAllComponents,
+			TLSSecurityProfile: &configv1.TLSSecurityProfile{
+				Type: configv1.TLSProfileModernType,
+			},
+		},
+	})
+
+	dep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "trust-manager", Namespace: "cert-manager"},
+		Spec: appsv1.DeploymentSpec{
+			Template: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{
+						Name: trustManagerContainerName,
+						Args: []string{"--tls-min-version=VersionTLS13", "--tls-cipher-suites=STALE"},
+					}},
+				},
+			},
+		},
+	}
+	if err := r.applyClusterTLSProfile(dep); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	argMap := containerArgMap(dep)
+	if _, ok := argMap["--tls-min-version"]; ok {
+		t.Fatalf("kind-not-served must strip cluster TLS args, got %#v", argMap)
+	}
+	if _, ok := argMap["--tls-cipher-suites"]; ok {
+		t.Fatalf("kind-not-served must strip stale cipher args, got %#v", argMap)
+	}
+}
+
 func TestApplyClusterTLSProfile_invalidCustomPropagates(t *testing.T) {
 	t.Setenv(trustManagerImageNameEnvVarName, testImage)
 	apiServer := &configv1.APIServer{
