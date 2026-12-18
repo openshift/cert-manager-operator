@@ -23,7 +23,10 @@ const (
 // WithClusterTLSProfileFromAPIServer applies TLS settings from
 // apiserver.config.openshift.io/cluster to cert-manager operands. It is only
 // registered when the shared config.openshift.io informer factory is available
-// (OpenShift clusters).
+// (OpenShift clusters). A missing cluster object is optional: previously
+// injected profile flags are stripped and the hook returns nil so operand sync
+// continues with default TLS. The informer watch stays registered, so a later
+// create is picked up. Other lister errors are returned.
 func WithClusterTLSProfileFromAPIServer(apiServerInformer configinformersv1.APIServerInformer) func(*operatorv1.OperatorSpec, *appsv1.Deployment) error {
 	return func(_ *operatorv1.OperatorSpec, deployment *appsv1.Deployment) error {
 		if len(deployment.Spec.Template.Spec.Containers) != 1 {
@@ -31,8 +34,13 @@ func WithClusterTLSProfileFromAPIServer(apiServerInformer configinformersv1.APIS
 				deployment.Namespace, deployment.Name, len(deployment.Spec.Template.Spec.Containers))
 		}
 
-		apiServer, err := apiServerInformer.Lister().Get("cluster")
+		apiServer, err := apiServerInformer.Lister().Get(tlsprofile.APIServerClusterName)
 		if err != nil {
+			if tlsprofile.IsAPIServerAbsent(err) {
+				klog.V(4).Infof("skipping cluster TLS profile for deployment %s: apiserver.config.openshift.io/cluster is not available: %v", deployment.Name, err)
+				stripClusterProfileTLSArgs(deployment)
+				return nil
+			}
 			return fmt.Errorf("failed to get apiserver.config.openshift.io/cluster: %w", err)
 		}
 

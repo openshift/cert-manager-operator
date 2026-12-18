@@ -1,13 +1,14 @@
 package common
 
 import (
-	"fmt"
+	"errors"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/tools/cache"
@@ -47,7 +48,7 @@ func (f *fakeAPIServerLister) Get(name string) (*configv1.APIServer, error) {
 	if f.apiServer != nil && f.apiServer.Name == name {
 		return f.apiServer, nil
 	}
-	return nil, fmt.Errorf("apiserver.config.openshift.io %q not found", name)
+	return nil, apierrors.NewNotFound(configv1.Resource("apiservers"), name)
 }
 
 // newFakeAPIServerInformer returns an APIServer informer backed by the given object.
@@ -642,8 +643,52 @@ func TestWithClusterTLSProfileFromAPIServer_UnknownDeployment(t *testing.T) {
 }
 
 func TestWithClusterTLSProfileFromAPIServer_APIServerNotFound(t *testing.T) {
-	// Create fake informer without the APIServer resource
+	// Missing cluster object is optional: keep default TLS and drop leftover profile flags.
 	apiServerInformer := newFakeAPIServerInformer(nil)
+
+	deployment := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: certmanagerWebhookDeployment,
+		},
+		Spec: appsv1.DeploymentSpec{
+			Template: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{
+						{
+							Name: "webhook",
+							Args: []string{
+								"--v=2",
+								"--secure-port=10250",
+								"--tls-min-version=VersionTLS12",
+								"--tls-cipher-suites=TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+								"--metrics-tls-min-version=VersionTLS12",
+								"--metrics-tls-cipher-suites=TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	hook := WithClusterTLSProfileFromAPIServer(apiServerInformer)
+	err := hook(&operatorv1.OperatorSpec{}, deployment)
+	require.NoError(t, err)
+
+	expectedArgs := []string{
+		"--v=2",
+		"--secure-port=10250",
+	}
+	actualArgs := deployment.Spec.Template.Spec.Containers[0].Args
+	if diff := cmp.Diff(expectedArgs, actualArgs); diff != "" {
+		t.Errorf("Args mismatch when apiserver/cluster is absent (-want +got):\n%s", diff)
+	}
+}
+
+func TestWithClusterTLSProfileFromAPIServer_ListerError(t *testing.T) {
+	apiServerInformer := &fakeAPIServerInformer{
+		lister: errAPIServerLister{err: errors.New("apiserver lister unavailable")},
+	}
 
 	deployment := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
@@ -665,8 +710,20 @@ func TestWithClusterTLSProfileFromAPIServer_APIServerNotFound(t *testing.T) {
 
 	hook := WithClusterTLSProfileFromAPIServer(apiServerInformer)
 	err := hook(&operatorv1.OperatorSpec{}, deployment)
-
-	// Should return an error when APIServer resource is not found
 	require.Error(t, err)
-	require.Contains(t, err.Error(), "failed to get apiserver.config.openshift.io/cluster")
+	require.ErrorContains(t, err, "failed to get apiserver.config.openshift.io/cluster")
+	require.ErrorContains(t, err, "apiserver lister unavailable")
+}
+
+// errAPIServerLister returns a non-NotFound error from Get.
+type errAPIServerLister struct {
+	err error
+}
+
+func (f errAPIServerLister) List(labels.Selector) ([]*configv1.APIServer, error) {
+	return nil, f.err
+}
+
+func (f errAPIServerLister) Get(string) (*configv1.APIServer, error) {
+	return nil, f.err
 }
