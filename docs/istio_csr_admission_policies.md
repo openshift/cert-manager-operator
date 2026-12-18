@@ -27,16 +27,14 @@ To check the installed policies:
 oc get validatingadmissionpolicy,validatingadmissionpolicybinding -l app.kubernetes.io/managed-by=cert-manager-operator
 ```
 
-### Allowing other users to manage IstioCSR
+### Opting out of admission policies
 
-If automation or users without cluster-wide permissions, for example a GitOps controller, must
-create or update `IstioCSR` resources, disable the IstioCSR policy by setting the
-`DISABLE_ISTIOCSR_ADMISSION_POLICY` environment variable in `spec.config.env` of the operator's
-subscription. Keep the entries that are already in the list: a merge patch that sets
-`spec.config.env` replaces the whole list and drops other variables, such as
-`OPERATOR_LOG_LEVEL`. For example, run
-`oc -n cert-manager-operator edit subscription <subscription_name>` and add or update only this
-entry:
+Each policy can be disabled independently by setting an environment variable in
+`spec.config.env` of the operator's subscription. Keep the entries that are already in the
+list: a merge patch that sets `spec.config.env` replaces the whole list and drops other
+variables, such as `OPERATOR_LOG_LEVEL`. For example, run
+`oc -n cert-manager-operator edit subscription <subscription_name>` and add or update only the
+entries you need:
 
 ```yaml
 spec:
@@ -44,13 +42,19 @@ spec:
     env:
     - name: DISABLE_ISTIOCSR_ADMISSION_POLICY
       value: "true"
+    - name: DISABLE_ISTIOCSR_CONFIGMAP_CREATE_POLICY
+      value: "true"
 ```
 
-After the operator deployment rolls out, the operator removes the
-`cert-manager-istiocsr-cluster-admin-writes` policy and binding. Access to `IstioCSR` is then
-governed by RBAC alone. The ConfigMap policy stays in place. Remove the variable, or set it to
-`false`, to install the policy again. A value that is not a boolean leaves the policy enabled
-and is reported in the operator log.
+| Environment variable | Effect when `"true"` |
+|---|---|
+| `DISABLE_ISTIOCSR_ADMISSION_POLICY` | Removes the `cert-manager-istiocsr-cluster-admin-writes` policy and binding. Access to `IstioCSR` is then governed by RBAC alone. The ConfigMap policy stays unless also disabled. |
+| `DISABLE_ISTIOCSR_CONFIGMAP_CREATE_POLICY` | Removes the `cert-manager-istio-csr-configmap-create` policy and binding. |
+
+Use `DISABLE_ISTIOCSR_ADMISSION_POLICY` when automation or users without cluster-wide
+permissions, for example a GitOps controller, must create or update `IstioCSR` resources.
+Remove a variable, or set it to `false`, to install that policy again. A value that is not a
+boolean leaves the policy enabled and is reported in the operator log.
 
 The policies are managed only while the IstioCSR feature is enabled on the operator. If the
 feature is turned off later, the operator no longer manages them and they stay in place; a
@@ -72,6 +76,12 @@ watches ConfigMaps in all namespaces.
   granted and the operator records a `NoNamespacesSelected` event on the IstioCSR. Removing the
   selector restores the cluster-wide grant and deletes the namespace-scoped Roles and
   RoleBindings. Existing `istio-ca-root-cert` ConfigMaps are not deleted.
+
+To keep cluster-wide ConfigMap create on the ClusterRole even when the selector is set (for
+example on OpenShift 4.16 before OLM role aggregation is undone), set
+`DISABLE_ISTIOCSR_NAMESPACED_RBAC=true` on the operator subscription. The operand still receives
+`--configmap-namespace-selector` from the CR; only the RBAC narrowing is skipped, and any
+namespace-scoped Roles and RoleBindings the operator created earlier are removed.
 
 An invalid selector sets the IstioCSR `Degraded` condition, and the operator leaves the
 existing access unchanged until the selector is fixed.

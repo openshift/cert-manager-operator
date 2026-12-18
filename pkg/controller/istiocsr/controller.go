@@ -168,6 +168,8 @@ func BuildCustomClient(mgr ctrl.Manager, admissionAPIAvailable bool) (client.Cli
 	if _, err = customCache.GetInformer(context.Background(), &corev1.Namespace{}); err != nil {
 		return nil, err
 	}
+	// Opt-out env vars that disable installing a policy still need these informers so the
+	// controllers can delete managed objects. The informers follow API availability only.
 	if admissionAPIAvailable {
 		if _, err = customCache.GetInformer(context.Background(), &admissionregistrationv1.ValidatingAdmissionPolicy{}); err != nil {
 			return nil, err
@@ -277,12 +279,20 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&rbacv1.RoleBinding{}, handler.EnqueueRequestsFromMapFunc(mapFunc), controllerManagedResourcePredicates).
 		Watches(&corev1.Service{}, handler.EnqueueRequestsFromMapFunc(mapFunc), controllerManagedResourcePredicates).
 		Watches(&corev1.ServiceAccount{}, handler.EnqueueRequestsFromMapFunc(mapFunc), controllerManagedResourcePredicates).
-		WatchesMetadata(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(mapFunc), controllerWatchResourcePredicates).
-		// Namespaces are not labeled by the controller; the default cache informer is used and
-		// the predicate keeps only events that can change the istioDataPlaneNamespaceSelector matches.
-		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.mapNamespaceToIstioCSR), builder.WithPredicates(namespaceSelectorWatchPredicate()))
+		WatchesMetadata(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(mapFunc), controllerWatchResourcePredicates)
 
-	if r.admissionPolicy.APIAvailable {
+	// Namespaces are not labeled by the controller; the default cache informer is used and
+	// the predicate keeps only events that can change the istioDataPlaneNamespaceSelector matches.
+	// Skip the watch when namespace-scoped ConfigMap RBAC is disabled: grants are not reconciled
+	// from namespace label changes in that mode.
+	if !r.admissionPolicy.NamespacedRBACDisabled {
+		controllerBuilder = controllerBuilder.Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.mapNamespaceToIstioCSR), builder.WithPredicates(namespaceSelectorWatchPredicate()))
+	}
+
+	// VAP watches restore the ConfigMap create policy after drift. Skip them when that policy
+	// is disabled so deletes do not re-enqueue forever. Cache entries for these types stay
+	// keyed on APIAvailable only so cleanup can still use the labeled informer.
+	if r.admissionPolicy.APIAvailable && !r.admissionPolicy.ConfigMapCreatePolicyDisabled {
 		controllerBuilder = controllerBuilder.
 			Watches(&admissionregistrationv1.ValidatingAdmissionPolicy{}, handler.EnqueueRequestsFromMapFunc(mapFunc), controllerManagedResourcePredicates).
 			Watches(&admissionregistrationv1.ValidatingAdmissionPolicyBinding{}, handler.EnqueueRequestsFromMapFunc(mapFunc), controllerManagedResourcePredicates)

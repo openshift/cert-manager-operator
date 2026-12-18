@@ -295,14 +295,15 @@ func TestCreateOrApplyRBACResourceNamespaceScopedConfigMaps(t *testing.T) {
 	}
 
 	tests := []struct {
-		name              string
-		selector          string
-		clusterRole       *rbacv1.ClusterRole
-		state             func() *rbacFakeState
-		wantErr           string
-		wantErrAlso       string
-		wantIrrecoverable bool
-		postAssert        func(*testing.T, *rbacFakeState, []string)
+		name                   string
+		selector               string
+		namespacedRBACDisabled bool
+		clusterRole            *rbacv1.ClusterRole
+		state                  func() *rbacFakeState
+		wantErr                string
+		wantErrAlso            string
+		wantIrrecoverable      bool
+		postAssert             func(*testing.T, *rbacFakeState, []string)
 	}{
 		{
 			name:     "selector grants configmap access only in matching active namespaces before the clusterrole is narrowed",
@@ -330,6 +331,26 @@ func TestCreateOrApplyRBACResourceNamespaceScopedConfigMaps(t *testing.T) {
 
 				narrowed := s.created[clusterRole].(*rbacv1.ClusterRole)
 				assert.Equal(t, clusterRoleRulesForNamespaceScopedConfigMaps(bindataClusterRoleRules(t)), narrowed.Rules)
+			},
+		},
+		{
+			name:                   "namespaced rbac opt-out keeps cluster-wide create and removes leftover grants",
+			selector:               testSelectorLabel + "=enabled",
+			namespacedRBACDisabled: true,
+			state: func() *rbacFakeState {
+				role, binding := testNamespacedGrants("ns-enabled", testIstioCSRNamespace)
+				return &rbacFakeState{
+					namespaces:   defaultNamespaces,
+					roles:        []rbacv1.Role{role},
+					roleBindings: []rbacv1.RoleBinding{binding},
+				}
+			},
+			postAssert: func(t *testing.T, s *rbacFakeState, _ []string) {
+				assert.Equal(t, bindataClusterRoleRules(t), s.created[clusterRole].(*rbacv1.ClusterRole).Rules)
+				assert.Contains(t, s.calls, "delete "+grantBinding("ns-enabled"))
+				assert.Contains(t, s.calls, "delete "+grantRole("ns-enabled"))
+				assert.NotContains(t, s.calls, "create "+grantRole("ns-enabled"))
+				assert.NotContains(t, s.calls, "create "+grantBinding("ns-enabled"))
 			},
 		},
 		{
@@ -785,6 +806,7 @@ func TestCreateOrApplyRBACResourceNamespaceScopedConfigMaps(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			r := testReconciler(t)
+			r.admissionPolicy.NamespacedRBACDisabled = tt.namespacedRBACDisabled
 			mock := &fakes.FakeCtrlClient{}
 			state := tt.state()
 			state.install(mock)

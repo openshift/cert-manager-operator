@@ -38,7 +38,14 @@ func (r *Reconciler) reconcileIstioCSRDeployment(istiocsr *v1alpha1.IstioCSR, is
 	}
 
 	if r.admissionPolicy.APIAvailable {
-		if err := r.createOrApplyConfigMapCreatePolicy(istiocsr, resourceLabels); err != nil {
+		if r.admissionPolicy.ConfigMapCreatePolicyDisabled {
+			r.log.V(1).Info("ConfigMap create admission policy is disabled, removing operator-managed policy objects",
+				"envVar", DisableIstioCSRConfigMapCreatePolicyEnvVarName)
+			if err := r.removeConfigMapCreatePolicy(); err != nil {
+				r.log.Error(err, "failed to remove configmap create admission policy")
+				return err
+			}
+		} else if err := r.createOrApplyConfigMapCreatePolicy(istiocsr, resourceLabels); err != nil {
 			r.log.Error(err, "failed to reconcile configmap create admission policy")
 			return err
 		}

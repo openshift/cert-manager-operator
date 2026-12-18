@@ -24,39 +24,49 @@ import (
 
 const testOperatorUsername = "system:serviceaccount:cert-manager-operator:cert-manager-operator-controller-manager"
 
-func TestWritePolicyDisabledFromEnv(t *testing.T) {
+func TestBoolEnvDisabledHelpers(t *testing.T) {
 	tests := []struct {
 		name         string
 		value        *string
 		wantDisabled bool
 		wantErr      bool
 	}{
-		{name: "unset keeps the policy enabled"},
-		{name: "empty keeps the policy enabled", value: ptr.To("")},
-		{name: "true disables the policy", value: ptr.To("true"), wantDisabled: true},
-		{name: "TRUE disables the policy", value: ptr.To("TRUE"), wantDisabled: true},
-		{name: "1 disables the policy", value: ptr.To("1"), wantDisabled: true},
-		{name: "false keeps the policy enabled", value: ptr.To("false")},
-		{name: "0 keeps the policy enabled", value: ptr.To("0")},
-		{name: "unparsable value keeps the policy enabled and reports an error", value: ptr.To("maybe"), wantErr: true},
+		{name: "unset keeps the feature enabled"},
+		{name: "empty keeps the feature enabled", value: ptr.To("")},
+		{name: "true disables the feature", value: ptr.To("true"), wantDisabled: true},
+		{name: "TRUE disables the feature", value: ptr.To("TRUE"), wantDisabled: true},
+		{name: "1 disables the feature", value: ptr.To("1"), wantDisabled: true},
+		{name: "false keeps the feature enabled", value: ptr.To("false")},
+		{name: "0 keeps the feature enabled", value: ptr.To("0")},
+		{name: "unparsable value keeps the feature enabled and reports an error", value: ptr.To("maybe"), wantErr: true},
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			lookup := func(key string) (string, bool) {
-				if key != DisableIstioCSRWritePolicyEnvVarName || tt.value == nil {
-					return "", false
+	helpers := []struct {
+		envName string
+		fromEnv func(func(string) (string, bool)) (bool, error)
+	}{
+		{DisableIstioCSRWritePolicyEnvVarName, WritePolicyDisabledFromEnv},
+		{DisableIstioCSRConfigMapCreatePolicyEnvVarName, ConfigMapCreatePolicyDisabledFromEnv},
+		{DisableIstioCSRNamespacedRBACEnvVarName, NamespacedRBACDisabledFromEnv},
+	}
+	for _, helper := range helpers {
+		for _, tt := range tests {
+			t.Run(helper.envName+"/"+tt.name, func(t *testing.T) {
+				lookup := func(key string) (string, bool) {
+					if key != helper.envName || tt.value == nil {
+						return "", false
+					}
+					return *tt.value, true
 				}
-				return *tt.value, true
-			}
-			disabled, err := WritePolicyDisabledFromEnv(lookup)
-			assert.Equal(t, tt.wantDisabled, disabled)
-			if tt.wantErr {
-				require.Error(t, err)
-				assert.Contains(t, err.Error(), DisableIstioCSRWritePolicyEnvVarName)
-			} else {
-				require.NoError(t, err)
-			}
-		})
+				disabled, err := helper.fromEnv(lookup)
+				assert.Equal(t, tt.wantDisabled, disabled)
+				if tt.wantErr {
+					require.Error(t, err)
+					assert.Contains(t, err.Error(), helper.envName)
+				} else {
+					require.NoError(t, err)
+				}
+			})
+		}
 	}
 }
 
@@ -300,10 +310,40 @@ func TestCreateOrApplyConfigMapCreatePolicy(t *testing.T) {
 func TestReconcileIstioCSRDeploymentConfigMapCreatePolicy(t *testing.T) {
 	t.Setenv("RELATED_IMAGE_CERT_MANAGER_ISTIOCSR", image)
 
-	for _, apiAvailable := range []bool{true, false} {
-		t.Run(fmt.Sprintf("api available %t", apiAvailable), func(t *testing.T) {
+	tests := []struct {
+		name           string
+		apiAvailable   bool
+		policyDisabled bool
+		wantCreates    []string
+		wantDeletes    []string
+	}{
+		{name: "api unavailable creates nothing"},
+		{
+			name:         "api available creates policy and binding",
+			apiAvailable: true,
+			wantCreates: []string{
+				"*v1.ValidatingAdmissionPolicy/" + ConfigMapCreatePolicyName,
+				"*v1.ValidatingAdmissionPolicyBinding/" + ConfigMapCreatePolicyName,
+			},
+		},
+		{
+			name:           "opt-out removes existing policy and binding",
+			apiAvailable:   true,
+			policyDisabled: true,
+			wantDeletes: []string{
+				"*v1.ValidatingAdmissionPolicyBinding/" + ConfigMapCreatePolicyName,
+				"*v1.ValidatingAdmissionPolicy/" + ConfigMapCreatePolicyName,
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
 			r := testReconciler(t)
-			r.admissionPolicy = AdmissionPolicyConfig{APIAvailable: apiAvailable, OperatorUsername: testOperatorUsername}
+			r.admissionPolicy = AdmissionPolicyConfig{
+				APIAvailable:                  tt.apiAvailable,
+				ConfigMapCreatePolicyDisabled: tt.policyDisabled,
+				OperatorUsername:              testOperatorUsername,
+			}
 			mock := &fakes.FakeCtrlClient{}
 			mock.GetCalls(func(_ context.Context, _ types.NamespacedName, obj client.Object) error {
 				switch o := obj.(type) {
@@ -314,7 +354,20 @@ func TestReconcileIstioCSRDeploymentConfigMapCreatePolicy(t *testing.T) {
 				}
 				return nil
 			})
-			var policyCreates []string
+			if tt.policyDisabled {
+				mock.ExistsCalls(func(_ context.Context, _ types.NamespacedName, obj client.Object) (bool, error) {
+					switch o := obj.(type) {
+					case *admissionregistrationv1.ValidatingAdmissionPolicy:
+						configMapCreatePolicyObject("system:serviceaccount:"+testIstioCSRNamespace+":cert-manager-istio-csr", controllerDefaultResourceLabels).DeepCopyInto(o)
+						return true, nil
+					case *admissionregistrationv1.ValidatingAdmissionPolicyBinding:
+						configMapCreatePolicyBindingObject(controllerDefaultResourceLabels).DeepCopyInto(o)
+						return true, nil
+					}
+					return false, nil
+				})
+			}
+			var policyCreates, policyDeletes []string
 			mock.CreateCalls(func(_ context.Context, obj client.Object, _ ...client.CreateOption) error {
 				switch obj.(type) {
 				case *admissionregistrationv1.ValidatingAdmissionPolicy, *admissionregistrationv1.ValidatingAdmissionPolicyBinding:
@@ -322,17 +375,18 @@ func TestReconcileIstioCSRDeploymentConfigMapCreatePolicy(t *testing.T) {
 				}
 				return nil
 			})
+			mock.DeleteCalls(func(_ context.Context, obj client.Object, _ ...client.DeleteOption) error {
+				switch obj.(type) {
+				case *admissionregistrationv1.ValidatingAdmissionPolicy, *admissionregistrationv1.ValidatingAdmissionPolicyBinding:
+					policyDeletes = append(policyDeletes, fmt.Sprintf("%T/%s", obj, obj.GetName()))
+				}
+				return nil
+			})
 			r.ctrlClient = mock
 
 			require.NoError(t, r.reconcileIstioCSRDeployment(testIstioCSR(), true))
-			if !apiAvailable {
-				assert.Empty(t, policyCreates)
-				return
-			}
-			assert.Equal(t, []string{
-				"*v1.ValidatingAdmissionPolicy/" + ConfigMapCreatePolicyName,
-				"*v1.ValidatingAdmissionPolicyBinding/" + ConfigMapCreatePolicyName,
-			}, policyCreates)
+			assert.Equal(t, tt.wantCreates, policyCreates)
+			assert.Equal(t, tt.wantDeletes, policyDeletes)
 		})
 	}
 }

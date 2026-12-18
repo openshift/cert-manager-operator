@@ -69,6 +69,26 @@ func resolveIstioCSRAdmissionPolicyConfig(discoveryClient discovery.DiscoveryInt
 		setupLog.Info("IstioCSR create/update admission policy is disabled by environment variable",
 			"envVar", istiocsr.DisableIstioCSRWritePolicyEnvVarName)
 	}
+
+	cmDisabled, err := istiocsr.ConfigMapCreatePolicyDisabledFromEnv(lookupEnv)
+	if err != nil {
+		setupLog.Error(err, "ignoring invalid environment variable value, the ConfigMap create admission policy stays enabled")
+	}
+	config.ConfigMapCreatePolicyDisabled = cmDisabled
+	if cmDisabled {
+		setupLog.Info("IstioCSR ConfigMap create admission policy is disabled by environment variable",
+			"envVar", istiocsr.DisableIstioCSRConfigMapCreatePolicyEnvVarName)
+	}
+
+	nsDisabled, err := istiocsr.NamespacedRBACDisabledFromEnv(lookupEnv)
+	if err != nil {
+		setupLog.Error(err, "ignoring invalid environment variable value, namespace-scoped ConfigMap RBAC stays enabled")
+	}
+	config.NamespacedRBACDisabled = nsDisabled
+	if nsDisabled {
+		setupLog.Info("IstioCSR namespace-scoped ConfigMap RBAC is disabled by environment variable",
+			"envVar", istiocsr.DisableIstioCSRNamespacedRBACEnvVarName)
+	}
 	return config, nil
 }
 
