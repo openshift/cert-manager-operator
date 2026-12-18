@@ -24,7 +24,7 @@ import (
 )
 
 // AdmissionPolicyControllerName is the name of the controller that manages the IstioCSR
-// create/update admission policy.
+// create/update admission policy and removes the ConfigMap create policy when it is disabled.
 const AdmissionPolicyControllerName = istiocsrCommonName + "-admission-policy-controller"
 
 // AdmissionPolicyReconciler keeps the IstioCSR create/update ValidatingAdmissionPolicy and its
@@ -32,6 +32,11 @@ const AdmissionPolicyControllerName = istiocsrCommonName + "-admission-policy-co
 // is created, so it is managed outside the IstioCSR reconcile loop. When the policy is turned
 // off with DisableIstioCSRWritePolicyEnvVarName, the reconciler removes the operator-managed
 // policy and binding instead.
+//
+// The ConfigMap create policy is installed by the IstioCSR reconcile loop, which needs the
+// IstioCSR namespace. When that policy is turned off with
+// DisableConfigMapCreatePolicyEnvVarName, this reconciler removes the operator-managed
+// ConfigMap policy and binding, so they are removed even when no IstioCSR is reconciled.
 type AdmissionPolicyReconciler struct {
 	common.CtrlClient
 
@@ -41,7 +46,8 @@ type AdmissionPolicyReconciler struct {
 	apiReader objectReader
 }
 
-// NewAdmissionPolicyReconciler returns a reconciler for the IstioCSR create/update policy.
+// NewAdmissionPolicyReconciler returns a reconciler for the IstioCSR create/update policy that
+// also removes the operator-managed ConfigMap create policy when it is disabled.
 func NewAdmissionPolicyReconciler(mgr ctrl.Manager, config AdmissionPolicyConfig) (*AdmissionPolicyReconciler, error) {
 	c, err := common.NewClient(mgr)
 	if err != nil {
@@ -64,9 +70,7 @@ func (r *AdmissionPolicyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	enqueue := handler.EnqueueRequestsFromMapFunc(func(context.Context, client.Object) []reconcile.Request {
 		return []reconcile.Request{request}
 	})
-	policyObjects := builder.WithPredicates(predicate.NewPredicateFuncs(func(obj client.Object) bool {
-		return obj.GetName() == IstioCSRWritePolicyName
-	}))
+	policyObjects := builder.WithPredicates(predicate.NewPredicateFuncs(r.watchedObject))
 
 	startup := make(chan event.GenericEvent, 1)
 	startup <- event.GenericEvent{Object: &admissionregistrationv1.ValidatingAdmissionPolicy{
@@ -81,14 +85,40 @@ func (r *AdmissionPolicyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Complete(r)
 }
 
-// Reconcile applies or removes the IstioCSR create/update policy and binding.
+// Reconcile applies or removes the IstioCSR create/update policy and binding, and removes the
+// operator-managed ConfigMap create policy and binding while that policy is disabled. The two
+// policies are handled independently: a failure for one does not stop the other.
 func (r *AdmissionPolicyReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl.Result, error) {
+	var writePolicyErr error
 	if r.config.WritePolicyDisabled {
 		r.log.V(1).Info("IstioCSR create/update admission policy is disabled, removing operator-managed policy objects",
 			"envVar", DisableIstioCSRWritePolicyEnvVarName)
-		return ctrl.Result{}, r.removeWritePolicy(ctx)
+		writePolicyErr = r.removeManagedPolicy(ctx, IstioCSRWritePolicyName)
+	} else {
+		writePolicyErr = r.applyWritePolicy(ctx)
 	}
-	return ctrl.Result{}, r.applyWritePolicy(ctx)
+
+	var configMapPolicyErr error
+	if r.config.ConfigMapPolicyDisabled {
+		r.log.V(1).Info("ConfigMap create admission policy is disabled, removing operator-managed policy objects",
+			"envVar", DisableConfigMapCreatePolicyEnvVarName)
+		configMapPolicyErr = r.removeManagedPolicy(ctx, ConfigMapCreatePolicyName)
+	}
+	return ctrl.Result{}, joinReconcileErrors(writePolicyErr, configMapPolicyErr)
+}
+
+// watchedObject reports whether events for obj are reconciled: the IstioCSR create/update
+// policy and binding always, and the ConfigMap create policy and binding while that policy is
+// disabled.
+func (r *AdmissionPolicyReconciler) watchedObject(obj client.Object) bool {
+	switch obj.GetName() {
+	case IstioCSRWritePolicyName:
+		return true
+	case ConfigMapCreatePolicyName:
+		return r.config.ConfigMapPolicyDisabled
+	default:
+		return false
+	}
 }
 
 func (r *AdmissionPolicyReconciler) applyWritePolicy(ctx context.Context) error {
@@ -185,19 +215,19 @@ func ensureWritePolicyObject[T client.Object](ctx context.Context, r *AdmissionP
 	return nil
 }
 
-// removeWritePolicy deletes the binding first so the policy stops being enforced, then the
-// policy. The operator cache holds only objects with the managed-resource label, so objects
-// with the same name that lack it, including a policy or binding the operator has not adopted
-// yet, are not seen and are left in place; the label is checked again before deleting.
-func (r *AdmissionPolicyReconciler) removeWritePolicy(ctx context.Context) error {
-	if err := r.deleteManagedObject(ctx, &admissionregistrationv1.ValidatingAdmissionPolicyBinding{}, validatingAdmissionPolicyBindingKind); err != nil {
+// removeManagedPolicy deletes the binding named name first so the policy stops being enforced,
+// then the policy. The operator cache holds only objects with the managed-resource label, so
+// objects with the same name that lack it, including a policy or binding the operator has not
+// adopted yet, are not seen and are left in place; the label is checked again before deleting.
+func (r *AdmissionPolicyReconciler) removeManagedPolicy(ctx context.Context, name string) error {
+	if err := r.deleteManagedObject(ctx, name, &admissionregistrationv1.ValidatingAdmissionPolicyBinding{}, validatingAdmissionPolicyBindingKind); err != nil {
 		return err
 	}
-	return r.deleteManagedObject(ctx, &admissionregistrationv1.ValidatingAdmissionPolicy{}, validatingAdmissionPolicyKind)
+	return r.deleteManagedObject(ctx, name, &admissionregistrationv1.ValidatingAdmissionPolicy{}, validatingAdmissionPolicyKind)
 }
 
-func (r *AdmissionPolicyReconciler) deleteManagedObject(ctx context.Context, obj client.Object, kind string) error {
-	key := client.ObjectKey{Name: IstioCSRWritePolicyName}
+func (r *AdmissionPolicyReconciler) deleteManagedObject(ctx context.Context, name string, obj client.Object, kind string) error {
+	key := client.ObjectKey{Name: name}
 	exists, err := r.Exists(ctx, key, obj)
 	if err != nil {
 		return common.FromClientError(err, "failed to check if %s %q exists", kind, key.Name)

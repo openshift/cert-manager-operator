@@ -2,9 +2,11 @@ package istiocsr
 
 import (
 	"context"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,18 +20,21 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apiserver/pkg/authentication/serviceaccount"
 	clientscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	controllerconfig "sigs.k8s.io/controller-runtime/pkg/config"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	"github.com/openshift/cert-manager-operator/api/operator/v1alpha1"
+	"github.com/openshift/cert-manager-operator/pkg/controller/common"
 )
 
 const (
@@ -409,26 +414,8 @@ func TestAdmissionPolicyReconcilerIntegration(t *testing.T) {
 	}
 	config, scheme, admin := startAdmissionEnvironment(t)
 	operatorUsername := bindOperatorRoles(t, admin)
-
-	mgr, err := ctrl.NewManager(impersonatedConfig(config, operatorUsername, serviceAccountGroups(integrationOperatorNamespace)...), ctrl.Options{
-		Scheme:                 scheme,
-		Logger:                 testr.New(t),
-		Metrics:                metricsserver.Options{BindAddress: "0"},
-		HealthProbeBindAddress: "0",
-		Controller:             controllerconfig.Controller{SkipNameValidation: ptr.To(true)},
-	})
-	require.NoError(t, err)
-	reconciler, err := NewAdmissionPolicyReconciler(mgr, AdmissionPolicyConfig{APIAvailable: true, OperatorUsername: operatorUsername})
-	require.NoError(t, err)
-	require.NoError(t, reconciler.SetupWithManager(mgr))
-
-	ctx, cancel := context.WithCancel(t.Context())
-	done := make(chan error, 1)
-	go func() { done <- mgr.Start(ctx) }()
-	t.Cleanup(func() {
-		cancel()
-		require.NoError(t, <-done)
-	})
+	ctx := t.Context()
+	startPolicyManager(ctx, t, config, scheme, operatorUsername, AdmissionPolicyConfig{})
 
 	policyKey := client.ObjectKey{Name: IstioCSRWritePolicyName}
 	installed := func() bool {
@@ -480,4 +467,199 @@ func TestAdmissionPolicyReconcilerIntegration(t *testing.T) {
 		return admin.Get(ctx, policyKey, current) == nil && admin.Get(ctx, policyKey, currentBinding) == nil &&
 			(current.ResourceVersion != settledPolicyVersion || currentBinding.ResourceVersion != settledBindingVersion)
 	}, 3*time.Second, 250*time.Millisecond, "restored policy and binding stay unchanged")
+}
+
+// startPolicyManager runs the admission policy reconciler with the opt-outs from policyConfig,
+// as the operator identity, in a manager whose cache holds only policy objects with the
+// managed-resource label, like the operator cache. The manager stops when ctx is done or the
+// returned function is called; the function also runs at test cleanup.
+func startPolicyManager(ctx context.Context, t *testing.T, config *rest.Config, scheme *runtime.Scheme, operatorUsername string, policyConfig AdmissionPolicyConfig) func() {
+	t.Helper()
+	managedOnly := cache.ByObject{Label: labels.SelectorFromSet(labels.Set{common.ManagedResourceLabelKey: RequestEnqueueLabelValue})}
+	mgr, err := ctrl.NewManager(impersonatedConfig(config, operatorUsername, serviceAccountGroups(integrationOperatorNamespace)...), ctrl.Options{
+		Scheme:                 scheme,
+		Logger:                 testr.New(t),
+		Metrics:                metricsserver.Options{BindAddress: "0"},
+		HealthProbeBindAddress: "0",
+		Controller:             controllerconfig.Controller{SkipNameValidation: ptr.To(true)},
+		Cache: cache.Options{ByObject: map[client.Object]cache.ByObject{
+			&admissionregistrationv1.ValidatingAdmissionPolicy{}:        managedOnly,
+			&admissionregistrationv1.ValidatingAdmissionPolicyBinding{}: managedOnly,
+		}},
+	})
+	require.NoError(t, err)
+	policyConfig.APIAvailable = true
+	policyConfig.OperatorUsername = operatorUsername
+	reconciler, err := NewAdmissionPolicyReconciler(mgr, policyConfig)
+	require.NoError(t, err)
+	require.NoError(t, reconciler.SetupWithManager(mgr))
+
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- mgr.Start(ctx) }()
+	var once sync.Once
+	stop := func() {
+		once.Do(func() {
+			cancel()
+			require.NoError(t, <-done)
+		})
+	}
+	t.Cleanup(stop)
+	return stop
+}
+
+// TestAdmissionPolicyAdoptionAndOptOutsIntegration runs the admission policy reconciler against
+// a real API server with a label-filtered cache. It checks that a hand-made policy and binding
+// with the IstioCSR write policy name are adopted in place only while the policy is enabled,
+// that the ConfigMap create policy opt-out removes only operator-managed objects, and that
+// rollback and re-enable converge. Objects with other names are never changed. Subtests share
+// one envtest instance and its objects, and run in order.
+func TestAdmissionPolicyAdoptionAndOptOutsIntegration(t *testing.T) {
+	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
+		t.Skip("set KUBEBUILDER_ASSETS to run admission policy integration tests")
+	}
+	config, scheme, admin := startAdmissionEnvironment(t)
+	operatorUsername := bindOperatorRoles(t, admin)
+	ctx := t.Context()
+	policyKey := client.ObjectKey{Name: IstioCSRWritePolicyName}
+	configMapPolicyKey := client.ObjectKey{Name: ConfigMapCreatePolicyName}
+
+	create := func(t *testing.T, obj client.Object) {
+		t.Helper()
+		obj.SetUID("")
+		obj.SetResourceVersion("")
+		require.NoError(t, admin.Create(ctx, obj))
+	}
+	getPolicy := func(key client.ObjectKey) (*admissionregistrationv1.ValidatingAdmissionPolicy, error) {
+		policy := &admissionregistrationv1.ValidatingAdmissionPolicy{}
+		return policy, admin.Get(ctx, key, policy)
+	}
+	getBinding := func(key client.ObjectKey) (*admissionregistrationv1.ValidatingAdmissionPolicyBinding, error) {
+		binding := &admissionregistrationv1.ValidatingAdmissionPolicyBinding{}
+		return binding, admin.Get(ctx, key, binding)
+	}
+	absent := func(key client.ObjectKey) bool {
+		_, policyErr := getPolicy(key)
+		_, bindingErr := getBinding(key)
+		return apierrors.IsNotFound(policyErr) && apierrors.IsNotFound(bindingErr)
+	}
+	adopted := func() bool {
+		policy, policyErr := getPolicy(policyKey)
+		binding, bindingErr := getBinding(policyKey)
+		return policyErr == nil && bindingErr == nil && isOperatorManaged(policy) && isOperatorManaged(binding) &&
+			!admissionPolicySpecModified(istioCSRWritePolicyObject(operatorUsername), policy) &&
+			!admissionPolicyBindingSpecModified(istioCSRWritePolicyBindingObject(), binding)
+	}
+	// resourceVersions returns the resourceVersion of every policy and binding by kind and
+	// name, which changes whenever any of them is written.
+	resourceVersions := func(keys ...client.ObjectKey) map[string]string {
+		versions := map[string]string{}
+		for _, key := range keys {
+			if policy, err := getPolicy(key); err == nil {
+				versions["policy/"+key.Name] = policy.ResourceVersion
+			}
+			if binding, err := getBinding(key); err == nil {
+				versions["binding/"+key.Name] = binding.ResourceVersion
+			}
+		}
+		return versions
+	}
+	requireUnchanged := func(t *testing.T, msg string, keys ...client.ObjectKey) {
+		t.Helper()
+		before := resourceVersions(keys...)
+		require.Never(t, func() bool {
+			return !maps.Equal(before, resourceVersions(keys...))
+		}, 3*time.Second, 250*time.Millisecond, msg)
+	}
+
+	// A hand-made policy and binding with the IstioCSR write policy name and none of the
+	// operator labels; the policy limits IstioCSR to a hardcoded namespace.
+	create(t, manualPlacementPolicy())
+	create(t, manualPlacementBinding())
+	manualPolicy, err := getPolicy(policyKey)
+	require.NoError(t, err)
+	manualBinding, err := getBinding(policyKey)
+	require.NoError(t, err)
+	unrelatedKey := client.ObjectKey{Name: "example-unrelated-unlabeled"}
+	unrelated := manualPlacementPolicy()
+	unrelated.Name = unrelatedKey.Name
+	create(t, unrelated)
+	unrelatedVersions := resourceVersions(unrelatedKey)
+
+	// Operator-managed ConfigMap create policy and binding, as the IstioCSR reconcile installs.
+	for _, obj := range configMapPolicyObjects(true) {
+		create(t, obj)
+	}
+
+	t.Run("write policy opt-out leaves a hand-made policy and binding unchanged", func(t *testing.T) {
+		stop := startPolicyManager(ctx, t, config, scheme, operatorUsername, AdmissionPolicyConfig{WritePolicyDisabled: true, ConfigMapPolicyDisabled: true})
+		defer stop()
+
+		// The ConfigMap objects are removed after the write policy is handled, so their removal
+		// shows the reconciler has run.
+		require.Eventually(t, func() bool { return absent(configMapPolicyKey) }, policyEnforcementTimeout, 250*time.Millisecond,
+			"managed configmap create policy and binding are removed while that policy is disabled")
+		policy, err := getPolicy(policyKey)
+		require.NoError(t, err)
+		binding, err := getBinding(policyKey)
+		require.NoError(t, err)
+		assert.Equal(t, manualPolicy.ResourceVersion, policy.ResourceVersion, "hand-made policy is not adopted while disabled")
+		assert.Equal(t, manualBinding.ResourceVersion, binding.ResourceVersion, "hand-made binding is not adopted while disabled")
+		requireUnchanged(t, "hand-made policy and binding stay unchanged while the write policy is disabled", policyKey)
+	})
+
+	t.Run("enabled write policy adopts the hand-made policy and binding in place", func(t *testing.T) {
+		// Created before the manager starts, so every reconcile below runs with them present. The
+		// ConfigMap create policy stays disabled, and the reconciles that adopt the write policy
+		// also check these objects.
+		for _, obj := range configMapPolicyObjects(false) {
+			create(t, obj)
+		}
+		stop := startPolicyManager(ctx, t, config, scheme, operatorUsername, AdmissionPolicyConfig{ConfigMapPolicyDisabled: true})
+		defer stop()
+
+		require.Eventually(t, adopted, policyEnforcementTimeout, 250*time.Millisecond, "hand-made policy and binding are adopted")
+		policy, err := getPolicy(policyKey)
+		require.NoError(t, err)
+		binding, err := getBinding(policyKey)
+		require.NoError(t, err)
+		assert.Equal(t, manualPolicy.UID, policy.UID, "the policy is updated in place, not created again")
+		assert.Equal(t, manualBinding.UID, binding.UID, "the binding is updated in place, not created again")
+		assert.Equal(t, "created by hand", policy.Annotations["example.com/note"], "annotations are kept")
+		assert.Equal(t, "platform", policy.Labels["example.com/team"], "unrelated labels are kept")
+		assert.Equal(t, IstioCSRWritePolicyName, binding.Spec.PolicyName)
+		requireUnchanged(t, "adopted objects settle; unlabeled configmap create policy objects are not removed", policyKey, configMapPolicyKey)
+		assert.False(t, absent(configMapPolicyKey), "unlabeled configmap create policy objects are kept")
+
+		// An adopted policy that loses the managed-resource label leaves the label-filtered
+		// cache; the reconciler is triggered by that and reads the object directly.
+		require.NoError(t, admin.Get(ctx, policyKey, policy))
+		policy.Labels = map[string]string{"example.com/team": "platform"}
+		policy.Spec = manualPlacementPolicy().Spec
+		require.NoError(t, admin.Update(ctx, policy))
+		require.Eventually(t, adopted, policyEnforcementTimeout, 250*time.Millisecond, "a policy that lost the label is adopted again")
+		readopted, err := getPolicy(policyKey)
+		require.NoError(t, err)
+		assert.Equal(t, manualPolicy.UID, readopted.UID)
+
+		require.NoError(t, admin.Delete(ctx, binding))
+		require.Eventually(t, adopted, policyEnforcementTimeout, 250*time.Millisecond, "a deleted binding is created again")
+	})
+
+	t.Run("write policy rollback removes the adopted objects", func(t *testing.T) {
+		stop := startPolicyManager(ctx, t, config, scheme, operatorUsername, AdmissionPolicyConfig{WritePolicyDisabled: true})
+		defer stop()
+		require.Eventually(t, func() bool { return absent(policyKey) }, policyEnforcementTimeout, 250*time.Millisecond,
+			"operator-managed write policy and binding are removed while disabled")
+		requireUnchanged(t, "configmap create policy objects are left to the istiocsr reconcile", configMapPolicyKey)
+	})
+
+	t.Run("write policy re-enable installs the policy again", func(t *testing.T) {
+		stop := startPolicyManager(ctx, t, config, scheme, operatorUsername, AdmissionPolicyConfig{})
+		defer stop()
+		require.Eventually(t, adopted, policyEnforcementTimeout, 250*time.Millisecond, "write policy and binding are installed again")
+		requireUnchanged(t, "re-enabled policy settles without further updates", policyKey)
+	})
+
+	assert.Equal(t, unrelatedVersions, resourceVersions(unrelatedKey), "a policy with another name is never changed")
 }

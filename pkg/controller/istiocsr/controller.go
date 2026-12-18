@@ -61,6 +61,9 @@ type Reconciler struct {
 	tlsConfig     TLSConfig
 	// admissionPolicy holds the admission policy settings resolved at operator startup.
 	admissionPolicy AdmissionPolicyConfig
+	// namespacedConfigMapRBAC holds the namespace-scoped ConfigMap RBAC setting resolved at
+	// operator startup.
+	namespacedConfigMapRBAC NamespacedConfigMapRBACConfig
 	// apiReader reads objects directly from the API server, bypassing the label-filtered cache.
 	apiReader objectReader
 }
@@ -72,24 +75,26 @@ type Reconciler struct {
 // +kubebuilder:rbac:groups=admissionregistration.k8s.io,resources=validatingadmissionpolicies;validatingadmissionpolicybindings,verbs=create;list;watch
 // +kubebuilder:rbac:groups=admissionregistration.k8s.io,resources=validatingadmissionpolicies;validatingadmissionpolicybindings,resourceNames=cert-manager-istiocsr-placement;cert-manager-istio-csr-configmap-create,verbs=get;update;delete
 
-// New returns a new Reconciler instance with the given TLS and admission policy configuration.
-// Both are resolved once at controller startup; subsequent changes to the cluster TLS profile
-// trigger an operator restart which re-initializes the controller with the new config, and
-// admission policy settings come from the operator environment.
-func New(mgr ctrl.Manager, tlsConfig TLSConfig, admissionPolicy AdmissionPolicyConfig) (*Reconciler, error) {
+// New returns a new Reconciler instance with the given TLS, admission policy and
+// namespace-scoped ConfigMap RBAC configuration. All are resolved once at controller startup;
+// subsequent changes to the cluster TLS profile trigger an operator restart which
+// re-initializes the controller with the new config, and the admission policy and ConfigMap
+// RBAC settings come from the operator environment.
+func New(mgr ctrl.Manager, tlsConfig TLSConfig, admissionPolicy AdmissionPolicyConfig, namespacedConfigMapRBAC NamespacedConfigMapRBACConfig) (*Reconciler, error) {
 	c, err := common.NewClient(mgr)
 	if err != nil {
 		return nil, err
 	}
 	return &Reconciler{
-		CtrlClient:      c,
-		ctx:             context.Background(),
-		eventRecorder:   mgr.GetEventRecorderFor(ControllerName),
-		log:             ctrl.Log.WithName(ControllerName),
-		scheme:          mgr.GetScheme(),
-		tlsConfig:       tlsConfig,
-		admissionPolicy: admissionPolicy,
-		apiReader:       mgr.GetAPIReader(),
+		CtrlClient:              c,
+		ctx:                     context.Background(),
+		eventRecorder:           mgr.GetEventRecorderFor(ControllerName),
+		log:                     ctrl.Log.WithName(ControllerName),
+		scheme:                  mgr.GetScheme(),
+		tlsConfig:               tlsConfig,
+		admissionPolicy:         admissionPolicy,
+		apiReader:               mgr.GetAPIReader(),
+		namespacedConfigMapRBAC: namespacedConfigMapRBAC,
 	}, nil
 }
 
@@ -181,10 +186,16 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 		WatchesMetadata(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(mapFunc), controllerWatchResourcePredicates).
 		Watches(&networkingv1.NetworkPolicy{}, handler.EnqueueRequestsFromMapFunc(mapFunc), controllerManagedResourcePredicates).
 		Watches(&certmanagerv1.Issuer{}, handler.EnqueueRequestsFromMapFunc(mapFunc), controllerWatchResourcePredicates).
-		Watches(&certmanagerv1.ClusterIssuer{}, handler.EnqueueRequestsFromMapFunc(mapFunc), controllerWatchResourcePredicates).
+		Watches(&certmanagerv1.ClusterIssuer{}, handler.EnqueueRequestsFromMapFunc(mapFunc), controllerWatchResourcePredicates)
+
+	// Namespace events matter only for namespace-scoped ConfigMap RBAC. When it is disabled,
+	// namespaces are not watched, so the controller starts no namespace informer of its own.
+	if !r.namespacedConfigMapRBAC.Disabled {
 		// Namespaces are not labeled by the controller; the default cache informer is used and
 		// the predicate keeps only events that can change the istioDataPlaneNamespaceSelector matches.
-		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.mapNamespaceToIstioCSR), builder.WithPredicates(namespaceSelectorWatchPredicate()))
+		controllerBuilder = controllerBuilder.
+			Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.mapNamespaceToIstioCSR), builder.WithPredicates(namespaceSelectorWatchPredicate()))
+	}
 
 	if r.admissionPolicy.APIAvailable {
 		controllerBuilder = controllerBuilder.

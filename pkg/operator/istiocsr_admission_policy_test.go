@@ -12,6 +12,7 @@ import (
 	"k8s.io/client-go/discovery"
 	fakediscovery "k8s.io/client-go/discovery/fake"
 	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/utils/ptr"
 
 	"github.com/openshift/cert-manager-operator/pkg/controller/istiocsr"
 )
@@ -97,6 +98,39 @@ func TestResolveIstioCSRAdmissionPolicyConfig(t *testing.T) {
 			want:      istiocsr.AdmissionPolicyConfig{APIAvailable: true, OperatorUsername: defaultUsername},
 		},
 		{
+			name:      "configmap opt-out disables only the configmap create policy",
+			discovery: fakeAdmissionDiscovery("validatingadmissionpolicies", "validatingadmissionpolicybindings"),
+			env:       map[string]string{istiocsr.DisableConfigMapCreatePolicyEnvVarName: "true"},
+			want:      istiocsr.AdmissionPolicyConfig{APIAvailable: true, ConfigMapPolicyDisabled: true, OperatorUsername: defaultUsername},
+		},
+		{
+			name:      "invalid configmap opt-out value keeps the configmap create policy enabled",
+			discovery: fakeAdmissionDiscovery("validatingadmissionpolicies", "validatingadmissionpolicybindings"),
+			env:       map[string]string{istiocsr.DisableConfigMapCreatePolicyEnvVarName: "yes please"},
+			want:      istiocsr.AdmissionPolicyConfig{APIAvailable: true, OperatorUsername: defaultUsername},
+		},
+		{
+			name:      "both policy opt-outs are read independently",
+			discovery: fakeAdmissionDiscovery("validatingadmissionpolicies", "validatingadmissionpolicybindings"),
+			env: map[string]string{
+				istiocsr.DisableIstioCSRWritePolicyEnvVarName:   "true",
+				istiocsr.DisableConfigMapCreatePolicyEnvVarName: "false",
+			},
+			want: istiocsr.AdmissionPolicyConfig{APIAvailable: true, WritePolicyDisabled: true, OperatorUsername: defaultUsername},
+		},
+		{
+			name:      "namespace-scoped configmap rbac opt-out does not change the admission policies",
+			discovery: fakeAdmissionDiscovery("validatingadmissionpolicies", "validatingadmissionpolicybindings"),
+			env:       map[string]string{istiocsr.DisableNamespacedConfigMapRBACEnvVarName: "true"},
+			want:      istiocsr.AdmissionPolicyConfig{APIAvailable: true, OperatorUsername: defaultUsername},
+		},
+		{
+			name:      "configmap opt-out is kept when the admission policy API is not served",
+			discovery: fakeAdmissionDiscovery("validatingwebhookconfigurations"),
+			env:       map[string]string{istiocsr.DisableConfigMapCreatePolicyEnvVarName: "true"},
+			want:      istiocsr.AdmissionPolicyConfig{APIAvailable: false, ConfigMapPolicyDisabled: true, OperatorUsername: defaultUsername},
+		},
+		{
 			name:      "operator namespace comes from the downward API",
 			discovery: fakeAdmissionDiscovery("validatingadmissionpolicies", "validatingadmissionpolicybindings"),
 			env:       map[string]string{operatorNamespaceEnvVarName: "custom-operator-ns"},
@@ -146,6 +180,72 @@ func TestResolveIstioCSRAdmissionPolicyConfig(t *testing.T) {
 			}
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestOptOutFromEnv(t *testing.T) {
+	const envVarName = "EXAMPLE_OPT_OUT"
+	tests := []struct {
+		name         string
+		value        *string
+		wantDisabled bool
+		wantErr      bool
+	}{
+		{name: "unset keeps the protection enabled"},
+		{name: "empty keeps the protection enabled", value: ptr.To("")},
+		{name: "true disables the protection", value: ptr.To("true"), wantDisabled: true},
+		{name: "TRUE disables the protection", value: ptr.To("TRUE"), wantDisabled: true},
+		{name: "1 disables the protection", value: ptr.To("1"), wantDisabled: true},
+		{name: "false keeps the protection enabled", value: ptr.To("false")},
+		{name: "0 keeps the protection enabled", value: ptr.To("0")},
+		{name: "unparsable value keeps the protection enabled and reports an error", value: ptr.To("maybe"), wantErr: true},
+		{name: "padded value is not a boolean and keeps the protection enabled", value: ptr.To(" true"), wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			env := map[string]string{}
+			if tt.value != nil {
+				env[envVarName] = *tt.value
+			}
+			disabled, err := optOutFromEnv(envLookup(env), envVarName)
+			assert.Equal(t, tt.wantDisabled, disabled)
+			if tt.wantErr {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), envVarName)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestResolveIstioCSRNamespacedConfigMapRBACConfig(t *testing.T) {
+	tests := []struct {
+		name string
+		env  map[string]string
+		want istiocsr.NamespacedConfigMapRBACConfig
+	}{
+		{name: "unset keeps namespace-scoped configmap rbac enabled"},
+		{name: "empty keeps namespace-scoped configmap rbac enabled", env: map[string]string{istiocsr.DisableNamespacedConfigMapRBACEnvVarName: ""}},
+		{
+			name: "true disables namespace-scoped configmap rbac",
+			env:  map[string]string{istiocsr.DisableNamespacedConfigMapRBACEnvVarName: "true"},
+			want: istiocsr.NamespacedConfigMapRBACConfig{Disabled: true},
+		},
+		{name: "false keeps namespace-scoped configmap rbac enabled", env: map[string]string{istiocsr.DisableNamespacedConfigMapRBACEnvVarName: "false"}},
+		{name: "invalid value keeps namespace-scoped configmap rbac enabled", env: map[string]string{istiocsr.DisableNamespacedConfigMapRBACEnvVarName: "disabled"}},
+		{
+			name: "admission policy opt-outs do not change namespace-scoped configmap rbac",
+			env: map[string]string{
+				istiocsr.DisableIstioCSRWritePolicyEnvVarName:   "true",
+				istiocsr.DisableConfigMapCreatePolicyEnvVarName: "true",
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, resolveIstioCSRNamespacedConfigMapRBACConfig(envLookup(tt.env)))
 		})
 	}
 }

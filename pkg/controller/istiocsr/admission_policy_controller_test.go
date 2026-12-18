@@ -530,6 +530,102 @@ func TestAdmissionPolicyReconcile(t *testing.T) {
 			},
 		},
 		{
+			name:   "configmap policy opt-out removes the managed configmap binding and then policy and keeps the write policy",
+			config: AdmissionPolicyConfig{ConfigMapPolicyDisabled: true},
+			state: func() *writePolicyFakeState {
+				return &writePolicyFakeState{others: withObjects(configMapPolicyObjects(true), unrelatedPolicyObjects())}
+			},
+			postAssert: func(t *testing.T, s *writePolicyFakeState) {
+				assert.Equal(t, []string{
+					bindingID(ConfigMapCreatePolicyName),
+					policyID(ConfigMapCreatePolicyName),
+				}, objectNames(s.deleted))
+				assert.Equal(t, []string{
+					policyID(IstioCSRWritePolicyName),
+					bindingID(IstioCSRWritePolicyName),
+				}, objectNames(s.created), "the istiocsr write policy is installed independently")
+			},
+		},
+		{
+			name:   "configmap policy opt-out leaves same-named objects without the managed label in place",
+			config: AdmissionPolicyConfig{ConfigMapPolicyDisabled: true},
+			state: func() *writePolicyFakeState {
+				return &writePolicyFakeState{policy: desiredWritePolicy(), binding: istioCSRWritePolicyBindingObject(), others: configMapPolicyObjects(false)}
+			},
+			postAssert: func(t *testing.T, s *writePolicyFakeState) {
+				assert.Empty(t, s.deleted)
+				assert.Empty(t, s.updated)
+				assert.Equal(t, configMapPolicyObjects(false), s.others)
+			},
+		},
+		{
+			name:   "both policy opt-outs remove only the managed objects with the policy names",
+			config: AdmissionPolicyConfig{WritePolicyDisabled: true, ConfigMapPolicyDisabled: true},
+			state: func() *writePolicyFakeState {
+				return &writePolicyFakeState{
+					policy: desiredWritePolicy(), binding: istioCSRWritePolicyBindingObject(),
+					others: withObjects(configMapPolicyObjects(true), unrelatedPolicyObjects()),
+				}
+			},
+			postAssert: func(t *testing.T, s *writePolicyFakeState) {
+				assert.Equal(t, []string{
+					bindingID(IstioCSRWritePolicyName),
+					policyID(IstioCSRWritePolicyName),
+					bindingID(ConfigMapCreatePolicyName),
+					policyID(ConfigMapCreatePolicyName),
+				}, objectNames(s.deleted))
+				assert.Empty(t, s.created)
+				assert.Empty(t, s.updated)
+			},
+		},
+		{
+			name:   "write policy failure does not stop the configmap policy removal",
+			config: AdmissionPolicyConfig{ConfigMapPolicyDisabled: true},
+			state: func() *writePolicyFakeState {
+				return &writePolicyFakeState{others: configMapPolicyObjects(true)}
+			},
+			preReq: func(m *fakes.FakeCtrlClient) {
+				m.CreateReturns(errTestClient)
+			},
+			wantErr: `failed to create validatingadmissionpolicy "cert-manager-istiocsr-placement": test client error`,
+			postAssert: func(t *testing.T, s *writePolicyFakeState) {
+				assert.Equal(t, []string{bindingID(ConfigMapCreatePolicyName), policyID(ConfigMapCreatePolicyName)}, objectNames(s.deleted),
+					"the configmap binding and policy are removed even though the write policy failed")
+			},
+		},
+		{
+			name:   "managed objects are deleted with preconditions from the cached copy",
+			config: AdmissionPolicyConfig{ConfigMapPolicyDisabled: true},
+			state: func() *writePolicyFakeState {
+				objs := configMapPolicyObjects(true)
+				for _, obj := range objs {
+					obj.SetUID(types.UID("uid-" + fmt.Sprintf("%T", obj)))
+					obj.SetResourceVersion("41")
+				}
+				return &writePolicyFakeState{policy: desiredWritePolicy(), binding: istioCSRWritePolicyBindingObject(), others: objs}
+			},
+			postAssert: func(t *testing.T, s *writePolicyFakeState) {
+				require.Len(t, s.deletePreconditions, 2)
+				for i, obj := range s.deleted {
+					assert.Equal(t, metav1.Preconditions{
+						UID:             ptr.To(types.UID("uid-" + fmt.Sprintf("%T", obj))),
+						ResourceVersion: ptr.To("41"),
+					}, s.deletePreconditions[i], "a delete must not remove an object that changed since it was cached")
+				}
+			},
+		},
+		{
+			name:   "configmap policy removal failure is returned and the write policy is still applied",
+			config: AdmissionPolicyConfig{ConfigMapPolicyDisabled: true},
+			state: func() *writePolicyFakeState {
+				return &writePolicyFakeState{others: configMapPolicyObjects(true), deleteErr: errTestClient}
+			},
+			wantErr: `failed to delete validatingadmissionpolicybinding "cert-manager-istio-csr-configmap-create": test client error`,
+			postAssert: func(t *testing.T, s *writePolicyFakeState) {
+				assert.Len(t, s.created, 2)
+			},
+		},
+		{
 			name: "missing operator label with an in-sync spec is restored",
 			state: func() *writePolicyFakeState {
 				relabeled := desiredWritePolicy()
@@ -737,6 +833,40 @@ func TestAdmissionPolicyReconcileAdoptionIsIdempotent(t *testing.T) {
 	assert.Zero(t, state.createAttempts)
 	assert.Empty(t, state.deleted)
 	assert.Equal(t, withObjects(unrelatedPolicyObjects(), configMapPolicyObjects(false)), state.others)
+}
+
+func TestAdmissionPolicyReconcilerWatchedObjects(t *testing.T) {
+	object := func(name string) client.Object {
+		return &admissionregistrationv1.ValidatingAdmissionPolicy{ObjectMeta: metav1.ObjectMeta{Name: name}}
+	}
+	tests := []struct {
+		name   string
+		config AdmissionPolicyConfig
+		want   map[string]bool
+	}{
+		{
+			name: "defaults watch only the istiocsr write policy",
+			want: map[string]bool{IstioCSRWritePolicyName: true, ConfigMapCreatePolicyName: false, "example-unrelated": false},
+		},
+		{
+			name:   "write policy opt-out still watches the write policy so managed objects are removed",
+			config: AdmissionPolicyConfig{WritePolicyDisabled: true},
+			want:   map[string]bool{IstioCSRWritePolicyName: true, ConfigMapCreatePolicyName: false, "example-unrelated": false},
+		},
+		{
+			name:   "configmap policy opt-out also watches the configmap create policy",
+			config: AdmissionPolicyConfig{ConfigMapPolicyDisabled: true},
+			want:   map[string]bool{IstioCSRWritePolicyName: true, ConfigMapCreatePolicyName: true, "example-unrelated": false},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := testAdmissionPolicyReconciler(t, &fakes.FakeCtrlClient{}, nil, tt.config)
+			for name, want := range tt.want {
+				assert.Equal(t, want, r.watchedObject(object(name)), name)
+			}
+		})
+	}
 }
 
 // TestEnsureWritePolicyObjectAdoptsOnlyTheReservedName checks that an object without the

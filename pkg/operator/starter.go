@@ -186,6 +186,7 @@ func RunOperator(ctx context.Context, cc *controllercmd.ControllerContext, tlsWa
 		if err != nil {
 			return fmt.Errorf("failed to resolve IstioCSR admission policy configuration: %w", err)
 		}
+		controllerConfig.IstioCSRNamespacedConfigMapRBAC = resolveIstioCSRNamespacedConfigMapRBACConfig(os.LookupEnv)
 	}
 	if controllerConfig.enabled() {
 		// Create unified manager for all enabled operand controllers

@@ -19,6 +19,11 @@ const (
 	// namespace selected by istioDataPlaneNamespaceSelector.
 	NamespacedConfigMapRBACName = istiocsrCommonName + "-configmap"
 
+	// DisableNamespacedConfigMapRBACEnvVarName is the operator environment variable that turns
+	// off namespace-scoped ConfigMap RBAC for the istio-csr operand. It can be set on the OLM
+	// Subscription with spec.config.env. It does not affect the admission policies.
+	DisableNamespacedConfigMapRBACEnvVarName = "DISABLE_ISTIOCSR_NAMESPACED_CONFIGMAP_RBAC"
+
 	// noNamespacesSelectedReason is the event reason recorded when
 	// istioDataPlaneNamespaceSelector matches no active namespace.
 	noNamespacesSelectedReason = "NoNamespacesSelected"
@@ -26,6 +31,23 @@ const (
 	roleKind        = "role"
 	roleBindingKind = "rolebinding"
 )
+
+// NamespacedConfigMapRBACConfig holds the namespace-scoped ConfigMap RBAC setting resolved once
+// at operator startup.
+type NamespacedConfigMapRBACConfig struct {
+	// Disabled is true when DisableNamespacedConfigMapRBACEnvVarName is set to a true value. The
+	// operand ClusterRole then keeps the ConfigMap rules from its manifest even when
+	// istioDataPlaneNamespaceSelector is set, no per-namespace grants are created, and namespace
+	// events are not watched. Grants left from an earlier reconcile are removed after the
+	// ClusterRole and its binding are restored.
+	Disabled bool
+}
+
+// namespaceScopedConfigMaps reports whether the operand's ConfigMap write access is granted in
+// the namespaces selected by istioDataPlaneNamespaceSelector instead of by its ClusterRole.
+func (r *Reconciler) namespaceScopedConfigMaps(istiocsr *v1alpha1.IstioCSR) bool {
+	return !r.namespacedConfigMapRBAC.Disabled && namespaceSelectorConfigured(istiocsr)
+}
 
 // clusterRoleRulesForNamespaceScopedConfigMaps replaces the ConfigMap rules of the operand
 // ClusterRole with cluster-wide list and watch only. The operand watches ConfigMap metadata in

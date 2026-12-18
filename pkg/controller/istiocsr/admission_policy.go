@@ -35,6 +35,12 @@ const (
 	// spec.config.env. It does not affect the ConfigMap create policy.
 	DisableIstioCSRWritePolicyEnvVarName = "DISABLE_ISTIOCSR_ADMISSION_POLICY"
 
+	// DisableConfigMapCreatePolicyEnvVarName is the operator environment variable that turns off
+	// the ConfigMap create admission policy for the istio-csr operand. It can be set on the OLM
+	// Subscription with spec.config.env. It does not affect the IstioCSR create/update policy
+	// or the namespace-scoped ConfigMap RBAC.
+	DisableConfigMapCreatePolicyEnvVarName = "DISABLE_ISTIOCSR_CONFIGMAP_ADMISSION_POLICY"
+
 	validatingAdmissionPolicyKind        = "validatingadmissionpolicy"
 	validatingAdmissionPolicyBindingKind = "validatingadmissionpolicybinding"
 )
@@ -49,26 +55,15 @@ type AdmissionPolicyConfig struct {
 	// WritePolicyDisabled is true when DisableIstioCSRWritePolicyEnvVarName is set to a true value.
 	WritePolicyDisabled bool
 
+	// ConfigMapPolicyDisabled is true when DisableConfigMapCreatePolicyEnvVarName is set to a
+	// true value. The IstioCSR controller then does not install the ConfigMap create policy,
+	// and the admission policy controller removes the operator-managed policy and binding.
+	ConfigMapPolicyDisabled bool
+
 	// OperatorUsername is the user name of the operator's own service account. The operator
 	// updates IstioCSR objects (finalizer, processed annotation), so the IstioCSR create/update
 	// policy does not apply to it.
 	OperatorUsername string
-}
-
-// WritePolicyDisabledFromEnv reports whether DisableIstioCSRWritePolicyEnvVarName turns off the
-// IstioCSR create/update admission policy. An unset or empty value keeps the policy enabled.
-// A value strconv.ParseBool cannot parse also keeps the policy enabled, and the parse error
-// is returned so the caller can log it.
-func WritePolicyDisabledFromEnv(lookupEnv func(string) (string, bool)) (bool, error) {
-	value, ok := lookupEnv(DisableIstioCSRWritePolicyEnvVarName)
-	if !ok || value == "" {
-		return false, nil
-	}
-	disabled, err := strconv.ParseBool(value)
-	if err != nil {
-		return false, fmt.Errorf("invalid %s value %q: %w", DisableIstioCSRWritePolicyEnvVarName, value, err)
-	}
-	return disabled, nil
 }
 
 // istioCSRWritePolicyObject returns the ValidatingAdmissionPolicy that allows IstioCSR create and

@@ -6,6 +6,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/labels"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/openshift/cert-manager-operator/api/operator/v1alpha1"
@@ -20,15 +21,19 @@ const (
 func (r *Reconciler) createOrApplyRBACResource(istiocsr *v1alpha1.IstioCSR, resourceLabels map[string]string, istioCSRCreateRecon bool) error {
 	serviceAccount := operandServiceAccountName()
 
-	selector, err := dataPlaneNamespaceSelector(istiocsr)
-	if err != nil {
-		return common.NewIrrecoverableError(err, "%s/%s configuration validation failed", istiocsr.GetNamespace(), istiocsr.GetName())
-	}
-
 	// With istioDataPlaneNamespaceSelector set, ConfigMap create, get and update are granted
 	// only in the selected namespaces. Those grants are created before the ClusterRole drops
 	// its cluster-wide ConfigMap write rules, so the running operand keeps access in the
-	// selected namespaces across the update.
+	// selected namespaces across the update. When namespace-scoped ConfigMap RBAC is disabled,
+	// the selector is still passed to the operand, but the ClusterRole keeps its ConfigMap
+	// rules and the namespaces are not read.
+	var selector labels.Selector
+	if r.namespaceScopedConfigMaps(istiocsr) {
+		var err error
+		if selector, err = dataPlaneNamespaceSelector(istiocsr); err != nil {
+			return common.NewIrrecoverableError(err, "%s/%s configuration validation failed", istiocsr.GetNamespace(), istiocsr.GetName())
+		}
+	}
 	if selector != nil {
 		if err := r.createOrApplyNamespacedConfigMapRBAC(istiocsr, selector, serviceAccount, resourceLabels); err != nil {
 			r.log.Error(err, "failed to reconcile namespace-scoped configmap rbac resources")
@@ -67,8 +72,9 @@ func (r *Reconciler) createOrApplyRBACResource(istiocsr *v1alpha1.IstioCSR, reso
 		return err
 	}
 
-	// Without a selector the ClusterRole grants ConfigMap writes in every namespace again, so
-	// namespace-scoped grants left from an earlier selector are removed once it is restored.
+	// Without a selector, or with namespace-scoped ConfigMap RBAC disabled, the ClusterRole
+	// grants ConfigMap writes in every namespace again, so namespace-scoped grants left from an
+	// earlier reconcile are removed only after it and its binding are restored.
 	if selector == nil {
 		if err := r.deleteStaleNamespacedConfigMapRBAC(istiocsr, nil); err != nil {
 			r.log.Error(err, "failed to remove namespace-scoped configmap rbac resources")
@@ -80,7 +86,7 @@ func (r *Reconciler) createOrApplyRBACResource(istiocsr *v1alpha1.IstioCSR, reso
 }
 
 func (r *Reconciler) createOrApplyClusterRoles(istiocsr *v1alpha1.IstioCSR, resourceLabels map[string]string, istioCSRCreateRecon bool) (string, error) {
-	desired := r.getClusterRoleObject(istiocsr.GetNamespace(), resourceLabels, namespaceSelectorConfigured(istiocsr))
+	desired := r.getClusterRoleObject(istiocsr.GetNamespace(), resourceLabels, r.namespaceScopedConfigMaps(istiocsr))
 
 	var (
 		exist    bool

@@ -2,6 +2,7 @@ package operator
 
 import (
 	"fmt"
+	"strconv"
 
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -60,16 +61,33 @@ func resolveIstioCSRAdmissionPolicyConfig(discoveryClient discovery.DiscoveryInt
 			"groupVersion", admissionregistrationv1.SchemeGroupVersion.String())
 	}
 
-	disabled, err := istiocsr.WritePolicyDisabledFromEnv(lookupEnv)
-	if err != nil {
-		setupLog.Error(err, "ignoring invalid environment variable value, the IstioCSR create/update admission policy stays enabled")
-	}
-	config.WritePolicyDisabled = disabled
-	if disabled {
-		setupLog.Info("IstioCSR create/update admission policy is disabled by environment variable",
-			"envVar", istiocsr.DisableIstioCSRWritePolicyEnvVarName)
-	}
+	config.WritePolicyDisabled = istioCSROptOutFromEnv(lookupEnv, istiocsr.DisableIstioCSRWritePolicyEnvVarName, "IstioCSR create/update admission policy")
+	config.ConfigMapPolicyDisabled = istioCSROptOutFromEnv(lookupEnv, istiocsr.DisableConfigMapCreatePolicyEnvVarName, "istio-csr ConfigMap create admission policy")
 	return config, nil
+}
+
+// resolveIstioCSRNamespacedConfigMapRBACConfig reads the namespace-scoped ConfigMap RBAC
+// setting from the operator environment. It does not depend on the admission policy API.
+func resolveIstioCSRNamespacedConfigMapRBACConfig(lookupEnv func(string) (string, bool)) istiocsr.NamespacedConfigMapRBACConfig {
+	return istiocsr.NamespacedConfigMapRBACConfig{
+		Disabled: istioCSROptOutFromEnv(lookupEnv, istiocsr.DisableNamespacedConfigMapRBACEnvVarName, "istio-csr namespace-scoped ConfigMap RBAC"),
+	}
+}
+
+// istioCSROptOutFromEnv reports whether the boolean opt-out envVarName turns off protection.
+// An unset, empty or false value keeps the protection enabled. A value that is not a boolean
+// also keeps it enabled and is logged, so a typo never turns a protection off.
+func istioCSROptOutFromEnv(lookupEnv func(string) (string, bool), envVarName, protection string) bool {
+	disabled, err := optOutFromEnv(lookupEnv, envVarName)
+	if err != nil {
+		setupLog.Error(err, "ignoring invalid environment variable value, the protection stays enabled",
+			"envVar", envVarName, "protection", protection)
+		return false
+	}
+	if disabled {
+		setupLog.Info("protection is disabled by environment variable", "envVar", envVarName, "protection", protection)
+	}
+	return disabled
 }
 
 // envOrDefault returns the value of the environment variable key, or fallback when it is
@@ -79,4 +97,19 @@ func envOrDefault(lookupEnv func(string) (string, bool), key, fallback string) s
 		return value
 	}
 	return fallback
+}
+
+// optOutFromEnv parses the boolean opt-out envVarName. An unset or empty value returns false.
+// A value strconv.ParseBool cannot parse also returns false, with the parse error so the caller
+// can log it.
+func optOutFromEnv(lookupEnv func(string) (string, bool), envVarName string) (bool, error) {
+	value, ok := lookupEnv(envVarName)
+	if !ok || value == "" {
+		return false, nil
+	}
+	disabled, err := strconv.ParseBool(value)
+	if err != nil {
+		return false, fmt.Errorf("invalid %s value %q: %w", envVarName, value, err)
+	}
+	return disabled, nil
 }

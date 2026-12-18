@@ -12,8 +12,10 @@ import (
 
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -24,40 +26,13 @@ import (
 
 const testOperatorUsername = "system:serviceaccount:cert-manager-operator:cert-manager-operator-controller-manager"
 
-func TestWritePolicyDisabledFromEnv(t *testing.T) {
-	tests := []struct {
-		name         string
-		value        *string
-		wantDisabled bool
-		wantErr      bool
-	}{
-		{name: "unset keeps the policy enabled"},
-		{name: "empty keeps the policy enabled", value: ptr.To("")},
-		{name: "true disables the policy", value: ptr.To("true"), wantDisabled: true},
-		{name: "TRUE disables the policy", value: ptr.To("TRUE"), wantDisabled: true},
-		{name: "1 disables the policy", value: ptr.To("1"), wantDisabled: true},
-		{name: "false keeps the policy enabled", value: ptr.To("false")},
-		{name: "0 keeps the policy enabled", value: ptr.To("0")},
-		{name: "unparsable value keeps the policy enabled and reports an error", value: ptr.To("maybe"), wantErr: true},
+func TestOptOutEnvVarNamesAreDistinct(t *testing.T) {
+	names := []string{
+		DisableIstioCSRWritePolicyEnvVarName,
+		DisableConfigMapCreatePolicyEnvVarName,
+		DisableNamespacedConfigMapRBACEnvVarName,
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			lookup := func(key string) (string, bool) {
-				if key != DisableIstioCSRWritePolicyEnvVarName || tt.value == nil {
-					return "", false
-				}
-				return *tt.value, true
-			}
-			disabled, err := WritePolicyDisabledFromEnv(lookup)
-			assert.Equal(t, tt.wantDisabled, disabled)
-			if tt.wantErr {
-				require.Error(t, err)
-				assert.Contains(t, err.Error(), DisableIstioCSRWritePolicyEnvVarName)
-			} else {
-				require.NoError(t, err)
-			}
-		})
-	}
+	assert.Len(t, sets.New(names...), len(names), "each opt-out must have its own environment variable")
 }
 
 func TestIstioCSRWritePolicyObject(t *testing.T) {
@@ -300,10 +275,42 @@ func TestCreateOrApplyConfigMapCreatePolicy(t *testing.T) {
 func TestReconcileIstioCSRDeploymentConfigMapCreatePolicy(t *testing.T) {
 	t.Setenv("RELATED_IMAGE_CERT_MANAGER_ISTIOCSR", image)
 
-	for _, apiAvailable := range []bool{true, false} {
-		t.Run(fmt.Sprintf("api available %t", apiAvailable), func(t *testing.T) {
+	tests := []struct {
+		name                    string
+		admissionPolicy         AdmissionPolicyConfig
+		namespacedConfigMapRBAC NamespacedConfigMapRBACConfig
+		wantPolicyCreates       bool
+	}{
+		{
+			name:              "api available installs the configmap create policy",
+			admissionPolicy:   AdmissionPolicyConfig{APIAvailable: true},
+			wantPolicyCreates: true,
+		},
+		{
+			name: "api not served installs no policy",
+		},
+		{
+			name:            "configmap create policy opt-out installs no policy",
+			admissionPolicy: AdmissionPolicyConfig{APIAvailable: true, ConfigMapPolicyDisabled: true},
+		},
+		{
+			name:              "istiocsr write policy opt-out keeps the configmap create policy",
+			admissionPolicy:   AdmissionPolicyConfig{APIAvailable: true, WritePolicyDisabled: true},
+			wantPolicyCreates: true,
+		},
+		{
+			name:                    "namespace-scoped configmap rbac opt-out keeps the configmap create policy",
+			admissionPolicy:         AdmissionPolicyConfig{APIAvailable: true},
+			namespacedConfigMapRBAC: NamespacedConfigMapRBACConfig{Disabled: true},
+			wantPolicyCreates:       true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
 			r := testReconciler(t)
-			r.admissionPolicy = AdmissionPolicyConfig{APIAvailable: apiAvailable, OperatorUsername: testOperatorUsername}
+			r.admissionPolicy = tt.admissionPolicy
+			r.admissionPolicy.OperatorUsername = testOperatorUsername
+			r.namespacedConfigMapRBAC = tt.namespacedConfigMapRBAC
 			mock := &fakes.FakeCtrlClient{}
 			mock.GetCalls(func(_ context.Context, _ types.NamespacedName, obj client.Object) error {
 				switch o := obj.(type) {
@@ -315,17 +322,22 @@ func TestReconcileIstioCSRDeploymentConfigMapCreatePolicy(t *testing.T) {
 				return nil
 			})
 			var policyCreates []string
+			var clusterRoles []*rbacv1.ClusterRole
 			mock.CreateCalls(func(_ context.Context, obj client.Object, _ ...client.CreateOption) error {
-				switch obj.(type) {
+				switch o := obj.(type) {
 				case *admissionregistrationv1.ValidatingAdmissionPolicy, *admissionregistrationv1.ValidatingAdmissionPolicyBinding:
 					policyCreates = append(policyCreates, fmt.Sprintf("%T/%s", obj, obj.GetName()))
+				case *rbacv1.ClusterRole:
+					clusterRoles = append(clusterRoles, o)
 				}
 				return nil
 			})
 			r.CtrlClient = mock
 
 			require.NoError(t, r.reconcileIstioCSRDeployment(testIstioCSR(), true))
-			if !apiAvailable {
+			assert.Zero(t, mock.DeleteCallCount(), "the istiocsr reconcile must not delete policy objects")
+			require.Len(t, clusterRoles, 1, "the rest of the operand is reconciled whatever the policy settings")
+			if !tt.wantPolicyCreates {
 				assert.Empty(t, policyCreates)
 				return
 			}

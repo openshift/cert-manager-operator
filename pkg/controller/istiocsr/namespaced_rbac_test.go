@@ -298,6 +298,7 @@ func TestCreateOrApplyRBACResourceNamespaceScopedConfigMaps(t *testing.T) {
 	tests := []struct {
 		name              string
 		selector          string
+		rbacDisabled      bool
 		clusterRole       *rbacv1.ClusterRole
 		state             func() *rbacFakeState
 		wantErr           string
@@ -565,6 +566,110 @@ func TestCreateOrApplyRBACResourceNamespaceScopedConfigMaps(t *testing.T) {
 			},
 		},
 		{
+			name:         "rbac opt-out keeps the manifest clusterrole rules with a selector and reads no namespaces",
+			selector:     testSelectorLabel + "=enabled",
+			rbacDisabled: true,
+			// A namespace list would fail, so success shows the namespaces are not read.
+			state: func() *rbacFakeState { return &rbacFakeState{namespaces: defaultNamespaces, listErr: errTestClient} },
+			postAssert: func(t *testing.T, s *rbacFakeState, events []string) {
+				assert.Equal(t, bindataClusterRoleRules(t), s.created[clusterRole].(*rbacv1.ClusterRole).Rules,
+					"the ClusterRole must match its manifest, the access granted without namespace-scoped RBAC")
+				s.callIndex(t, "create "+clusterRoleBinding)
+				for _, call := range s.calls {
+					assert.NotContains(t, call, NamespacedConfigMapRBACName, "no namespace-scoped grant may be written")
+				}
+				for _, e := range events {
+					assert.NotContains(t, e, noNamespacesSelectedReason)
+				}
+			},
+		},
+		{
+			name:         "rbac opt-out restores the narrowed clusterrole and its binding before removing operator-managed grants",
+			selector:     testSelectorLabel + "=enabled",
+			rbacDisabled: true,
+			clusterRole:  existingClusterRole(clusterRoleRulesForNamespaceScopedConfigMaps(bindataClusterRoleRules(t))),
+			state: func() *rbacFakeState {
+				role, binding := testNamespacedGrants("ns-enabled", testIstioCSRNamespace)
+				foreignRole, foreignBinding := testNamespacedGrants("ns-unlabeled", testIstioCSRNamespace)
+				foreignRole.Labels = map[string]string{"owner": "someone-else"}
+				foreignBinding.Labels = map[string]string{"owner": "someone-else"}
+				return &rbacFakeState{
+					namespaces:   defaultNamespaces,
+					listErr:      errTestClient,
+					roles:        []rbacv1.Role{role, foreignRole, *testRole()},
+					roleBindings: []rbacv1.RoleBinding{binding, foreignBinding, *testRoleBinding()},
+					existing: map[string]client.Object{
+						"ClusterRole:/" + testExistingClusterRoleName: existingClusterRole(clusterRoleRulesForNamespaceScopedConfigMaps(bindataClusterRoleRules(t))),
+					},
+				}
+			},
+			postAssert: func(t *testing.T, s *rbacFakeState, _ []string) {
+				clusterRoleUpdate := s.callIndex(t, "update ClusterRole:/"+testExistingClusterRoleName)
+				bindingDelete := s.callIndex(t, "delete "+grantBinding("ns-enabled"))
+				roleDelete := s.callIndex(t, "delete "+grantRole("ns-enabled"))
+				assert.Less(t, clusterRoleUpdate, bindingDelete, "access must be restored before a grant is removed")
+				assert.Less(t, s.callIndex(t, "create "+clusterRoleBinding), bindingDelete,
+					"the cluster-wide binding must exist before the namespaced grant is removed")
+				assert.Less(t, bindingDelete, roleDelete)
+				assert.Equal(t, bindataClusterRoleRules(t), s.updated["ClusterRole:/"+testExistingClusterRoleName].(*rbacv1.ClusterRole).Rules,
+					"the restored ClusterRole must match its manifest, no broader")
+				assert.NotContains(t, s.calls, "delete "+grantRole("ns-unlabeled"), "objects without the managed label are not removed")
+				assert.NotContains(t, s.calls, "delete "+grantBinding("ns-unlabeled"))
+				for _, call := range s.calls {
+					if strings.HasPrefix(call, "delete ") {
+						assert.Contains(t, call, NamespacedConfigMapRBACName, "only namespace-scoped configmap grants may be deleted")
+					}
+					if strings.HasPrefix(call, "create ") {
+						assert.NotContains(t, call, NamespacedConfigMapRBACName, "no namespace-scoped grant may be created")
+					}
+				}
+			},
+		},
+		{
+			name:         "rbac opt-out keeps the grants when the clusterrole cannot be restored",
+			selector:     testSelectorLabel + "=enabled",
+			rbacDisabled: true,
+			clusterRole:  existingClusterRole(clusterRoleRulesForNamespaceScopedConfigMaps(bindataClusterRoleRules(t))),
+			state: func() *rbacFakeState {
+				role, binding := testNamespacedGrants("ns-enabled", testIstioCSRNamespace)
+				return &rbacFakeState{
+					namespaces:   defaultNamespaces,
+					roles:        []rbacv1.Role{role},
+					roleBindings: []rbacv1.RoleBinding{binding},
+					existing: map[string]client.Object{
+						"ClusterRole:/" + testExistingClusterRoleName: existingClusterRole(clusterRoleRulesForNamespaceScopedConfigMaps(bindataClusterRoleRules(t))),
+					},
+					updateErrs: map[string]error{"ClusterRole:/" + testExistingClusterRoleName: errTestClient},
+				}
+			},
+			wantErr: "clusterrole resource: test client error",
+			postAssert: func(t *testing.T, s *rbacFakeState, _ []string) {
+				for _, call := range s.calls {
+					assert.False(t, strings.HasPrefix(call, "delete "), "grants must stay until access is restored, got %v", s.calls)
+				}
+			},
+		},
+		{
+			name:         "rbac opt-out keeps the grants when the clusterrolebinding cannot be created",
+			selector:     testSelectorLabel + "=enabled",
+			rbacDisabled: true,
+			state: func() *rbacFakeState {
+				role, binding := testNamespacedGrants("ns-enabled", testIstioCSRNamespace)
+				return &rbacFakeState{
+					namespaces:   defaultNamespaces,
+					roles:        []rbacv1.Role{role},
+					roleBindings: []rbacv1.RoleBinding{binding},
+					createErrs:   map[string]error{clusterRoleBinding: errTestClient},
+				}
+			},
+			wantErr: "test client error",
+			postAssert: func(t *testing.T, s *rbacFakeState, _ []string) {
+				for _, call := range s.calls {
+					assert.False(t, strings.HasPrefix(call, "delete "), "grants must stay until access is restored, got %v", s.calls)
+				}
+			},
+		},
+		{
 			name:     "stale cleanup ignores same-named objects without the managed label",
 			selector: testSelectorLabel + "=enabled",
 			state: func() *rbacFakeState {
@@ -786,6 +891,7 @@ func TestCreateOrApplyRBACResourceNamespaceScopedConfigMaps(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			r := testReconciler(t)
+			r.namespacedConfigMapRBAC = NamespacedConfigMapRBACConfig{Disabled: tt.rbacDisabled}
 			mock := &fakes.FakeCtrlClient{}
 			state := tt.state()
 			state.install(mock)

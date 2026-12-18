@@ -155,6 +155,10 @@ type ControllerConfig struct {
 	// IstioCSRAdmissionPolicy holds the IstioCSR admission policy settings. It is used only
 	// when EnableIstioCSR is true.
 	IstioCSRAdmissionPolicy istiocsr.AdmissionPolicyConfig
+
+	// IstioCSRNamespacedConfigMapRBAC holds the IstioCSR namespace-scoped ConfigMap RBAC
+	// setting. It is used only when EnableIstioCSR is true.
+	IstioCSRNamespacedConfigMapRBAC istiocsr.NamespacedConfigMapRBACConfig
 }
 
 func (config ControllerConfig) enabled() bool {
@@ -195,7 +199,7 @@ func NewControllerManager(config ControllerConfig) (*Manager, error) {
 
 	// Setup enabled controllers
 	if config.EnableIstioCSR {
-		if err := setupIstioCSRController(mgr, config.IstioCSRAdmissionPolicy); err != nil {
+		if err := setupIstioCSRController(mgr, config.IstioCSRAdmissionPolicy, config.IstioCSRNamespacedConfigMapRBAC); err != nil {
 			return nil, err
 		}
 	}
@@ -224,9 +228,12 @@ func NewControllerManager(config ControllerConfig) (*Manager, error) {
 
 // setupIstioCSRController creates and registers the IstioCSR controller with the manager.
 // It reads the cluster TLS profile once at startup; subsequent changes trigger an
-// operator restart via SecurityProfileWatcher. When the ValidatingAdmissionPolicy API is
-// served, it also registers the controller for the IstioCSR create/update admission policy.
-func setupIstioCSRController(mgr ctrl.Manager, admissionPolicy istiocsr.AdmissionPolicyConfig) error {
+// operator restart via SecurityProfileWatcher. The admission policy and namespace-scoped
+// ConfigMap RBAC settings come from the operator environment. When the
+// ValidatingAdmissionPolicy API is served, it also registers the admission policy controller,
+// which manages the IstioCSR create/update policy and removes the ConfigMap create policy
+// when that policy is disabled.
+func setupIstioCSRController(mgr ctrl.Manager, admissionPolicy istiocsr.AdmissionPolicyConfig, namespacedConfigMapRBAC istiocsr.NamespacedConfigMapRBACConfig) error {
 	setupLog.Info("setting up controller", "name", istiocsr.ControllerName)
 
 	tlsConfig, err := resolveIstioCSRTLSConfig(mgr.GetAPIReader())
@@ -234,7 +241,7 @@ func setupIstioCSRController(mgr ctrl.Manager, admissionPolicy istiocsr.Admissio
 		return fmt.Errorf("failed to resolve TLS config for %s: %w", istiocsr.ControllerName, err)
 	}
 
-	r, err := istiocsr.New(mgr, tlsConfig, admissionPolicy)
+	r, err := istiocsr.New(mgr, tlsConfig, admissionPolicy, namespacedConfigMapRBAC)
 	if err != nil {
 		return fmt.Errorf("failed to create %s reconciler object: %w", istiocsr.ControllerName, err)
 	}

@@ -984,6 +984,8 @@ spec:
                 - name: CLOUD_CREDENTIALS_SECRET_NAME
                 - name: UNSUPPORTED_ADDON_FEATURES
                 - name: DISABLE_ISTIOCSR_ADMISSION_POLICY
+                - name: DISABLE_ISTIOCSR_CONFIGMAP_ADMISSION_POLICY
+                - name: DISABLE_ISTIOCSR_NAMESPACED_CONFIGMAP_RBAC
                 image: openshift.io/cert-manager-operator:latest
                 imagePullPolicy: IfNotPresent
                 name: cert-manager-operator
