@@ -699,6 +699,16 @@ func getCertManagerOperatorSubscription(ctx context.Context, loader library.Dyna
 	return subName, nil
 }
 
+// certManagerOperatorSubscriptionInstalled reports whether the operator was installed via OLM.
+func certManagerOperatorSubscriptionInstalled(ctx context.Context, loader library.DynamicResourceLoader) (bool, error) {
+	subscriptionClient := loader.DynamicClient.Resource(subscriptionSchema).Namespace("cert-manager-operator")
+	subs, err := subscriptionClient.List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return false, err
+	}
+	return len(subs.Items) > 0, nil
+}
+
 // getSubscriptionEnvVar returns the value of an env var from the Subscription's spec.config.env,
 // or "" if the name is not present. valueFrom entries are treated as absent (empty string).
 func getSubscriptionEnvVar(ctx context.Context, loader library.DynamicResourceLoader, envName string) (string, error) {
