@@ -41,6 +41,15 @@ func (r *Reconciler) reconcileIstioCSRDeployment(istiocsr *v1alpha1.IstioCSR, is
 		return err
 	}
 
+	// When the ConfigMap create policy is disabled, the admission policy controller removes the
+	// operator-managed policy and binding, so they are not installed here.
+	if r.admissionPolicy.APIAvailable && !r.admissionPolicy.ConfigMapPolicyDisabled {
+		if err := r.createOrApplyConfigMapCreatePolicy(istiocsr, resourceLabels); err != nil {
+			r.log.Error(err, "failed to reconcile configmap create admission policy")
+			return err
+		}
+	}
+
 	if err := r.createOrApplyCertificates(istiocsr, resourceLabels, istioCSRCreateRecon); err != nil {
 		r.log.Error(err, "failed to reconcile certificate resource")
 		return err

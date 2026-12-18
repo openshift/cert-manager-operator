@@ -68,9 +68,12 @@ Condition types (`conditions.go`): `Ready`, `Degraded`. Reasons: `Failed`, `Read
 | Image | `RELATED_IMAGE_CERT_MANAGER_ISTIOCSR` | `istiocsr/constants.go` |
 | Apply | Exists? update via `UpdateWithRetry`; else Create | e.g. `services.go`, `deployments.go` |
 | Singleton | Disallows multiple IstioCSR instances | `disallowMultipleIstioCSRInstances` |
-| Watches | Certificate, Deployment, RBAC, Service, SA, ConfigMap, Secret (metadata), NetworkPolicy, Issuer, ClusterIssuer | `controller.go` |
+| Watches | Certificate, Deployment, RBAC, Service, SA, ConfigMap, Secret (metadata), NetworkPolicy, Issuer, ClusterIssuer, Namespace (create/label changes; not watched when namespace-scoped ConfigMap RBAC is disabled), VAP/VAPB when served | `controller.go` |
 | Labels | Managed label value `cert-manager-istio-csr`; watch label `istiocsr.openshift.operator.io/watched-by` | `constants.go` |
 | Finalizer | `istiocsr.openshift.operator.io/cert-manager-istio-csr-controller` | `constants.go` |
+| IstioCSR write policy | `cert-manager-istiocsr-placement` VAP/VAPB, installed only when VAP v1 is served (startup discovery): IstioCSR create/update limited to cluster admins. Own reconciler; drift restored with a full-spec update, not SSA; an existing policy/binding with that name is adopted in place even without operator labels, only while enabled. Opt-out `DISABLE_ISTIOCSR_ADMISSION_POLICY` (removes labeled objects only). Operator SA (`OPERATOR_NAMESPACE`/`OPERATOR_SERVICE_ACCOUNT_NAME`) and finalizer removal during deletion are not matched | `admission_policy*.go`, `pkg/operator/istiocsr_admission_policy.go` |
+| ConfigMap create policy | `cert-manager-istio-csr-configmap-create`: operand SA may create only `istio-ca-root-cert`. Create+Update in the IstioCSR reconcile, ownership-checked. Opt-out `DISABLE_ISTIOCSR_CONFIGMAP_ADMISSION_POLICY`; the admission policy reconciler removes the labeled objects | `admission_policy*.go`, `install_istiocsr.go` |
+| ConfigMap RBAC | Selector unset: ClusterRole grants ConfigMap create. Selector set: ClusterRole keeps cluster-wide list/watch; per-namespace `cert-manager-istio-csr-configmap` Role/RoleBinding in matching namespaces, created before the ClusterRole is narrowed; stale grants removed. Opt-out `DISABLE_ISTIOCSR_NAMESPACED_CONFIGMAP_RBAC` behaves like an unset selector for RBAC only (selector still passed to the operand) and skips the Namespace watch | `namespaced_rbac.go`, `rbacs.go` |
 
 ## Common Mistakes
 

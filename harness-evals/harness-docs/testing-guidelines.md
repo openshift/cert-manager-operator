@@ -14,7 +14,7 @@ Repo-specific testing reference for `cert-manager-operator`. For generic testing
 
 ## When to Use Which Suite
 
-- **Unit (`pkg/...`)**: default choice for controller logic — reconcile branches, resource-builder functions (`getDeploymentObject`, `getServiceObject`, etc.), validation, and drift detection. Fast, no cluster/envtest needed. Use the counterfeiter fake (`fakes.FakeCtrlClient`) to isolate a single reconciler function.
+- **Unit (`pkg/...`)**: default choice for controller logic — reconcile branches, resource-builder functions (`getDeploymentObject`, `getServiceObject`, etc.), validation, and drift detection. Fast, no cluster/envtest needed. Use the counterfeiter fake (`fakes.FakeCtrlClient`) to isolate a single reconciler function. Exception: `pkg/controller/istiocsr/*_integration_test.go` use envtest to check admission policy decisions, operator RBAC and policy adoption against a real API server; they skip without `KUBEBUILDER_ASSETS`, which `make test-unit` sets.
 - **API tests (`test/apis`)**: use when you change CRD schema, defaults, or CEL `XValidation` rules under `api/operator/v1alpha1`. These run real API-server admission (via envtest) against fixtures in `api/operator/v1alpha1/tests/{certmanagers,istiocsrs,trustmanagers}.operator.openshift.io/`. A unit test cannot validate CEL/OpenAPI schema enforcement — only envtest can.
 - **E2E (`test/e2e`)**: use for anything that requires a real OpenShift cluster and real operands — Route/Ingress integration, actual cert-manager `Certificate`/`Issuer` issuance, IstioCSR/TrustManager install and drift-repair against a live deployment, feature-gate behavior, ServiceMesh smoke tests. Requires a running cluster with the operator already installed and cert-manager operands `Available` (see `test-e2e-wait-for-stable-state`).
 
@@ -54,7 +54,7 @@ Apply strategy differs **per controller stack** — assert the call that actuall
 | Controller | Stack | Apply call to assert | Fake |
 |------------|-------|----------------------|------|
 | `pkg/controller/certmanager` | library-go `resourceapply` | `resourceapply.ApplyDeployment`/equivalent return values and `ExpectedGeneration`/`forceRollout` diffs | plain `library-go` fake clientset (no counterfeiter) |
-| `pkg/controller/istiocsr` | ctrl-runtime, imperative | `Create` then `UpdateWithRetry` (see `services.go`, `deployments.go`) | `fakes.FakeCtrlClient` — assert `CreateCallCount`/`UpdateWithRetryCallCount`, **not** `PatchCallCount` |
+| `pkg/controller/istiocsr` | ctrl-runtime, imperative | `Create` then `UpdateWithRetry` (see `services.go`, `deployments.go`); admission policies and namespace-scoped grants use `Create`/`Update` after a direct read (`managed_objects.go`) | `fakes.FakeCtrlClient` — assert `CreateCallCount`/`UpdateWithRetryCallCount` or `UpdateCallCount` to match the path, **not** `PatchCallCount` |
 | `pkg/controller/trustmanager` | ctrl-runtime **SSA** | `Patch(ctx, obj, client.Apply, client.FieldOwner("trust-manager-controller"), client.ForceOwnership)` | `fakes.FakeCtrlClient` — assert `PatchCallCount`, **not** `Update`/`Create` |
 
 A TrustManager test asserting `UpdateCallCount` (or an IstioCSR test asserting `PatchCallCount`) is testing the wrong call path even if it happens to pass — verify against the controller's actual client method before trusting a green test.

@@ -72,6 +72,34 @@ if effective.MinTLSVersion == configv1.VersionTLS13 {
   object for TrustManager, follow the `*Modified` diff-then-`Patch(client.Apply, ForceOwnership)`
   pattern in `rbacs.go`, not a blind re-apply.
 
+- IstioCSR ConfigMap RBAC follows `istioDataPlaneNamespaceSelector`: with a selector, ConfigMap
+  `create` and `get`/`update` of `istio-ca-root-cert` are granted per selected namespace and the
+  ClusterRole keeps only `list`/`watch` (the operand informer is cluster-wide). Create the
+  namespaced grants before narrowing the ClusterRole, and restore the ClusterRole before deleting
+  them (`pkg/controller/istiocsr/namespaced_rbac.go`).
+- Operator permissions on `validatingadmissionpolicies`/`validatingadmissionpolicybindings` are
+  `resourceNames`-scoped for get/update/delete; add new policy names to the marker in
+  `pkg/controller/istiocsr/controller.go` instead of widening the rule.
+
+## Admission Policies (IstioCSR)
+
+- Policies are installed only when discovery reports both VAP v1 resources served
+  (`pkg/operator/istiocsr_admission_policy.go`); their informers start only in that case.
+- Set every API-server-defaulted field explicitly in policy builders (`newValidatingAdmissionPolicy`)
+  so read-back objects compare equal; the envtest integration test checks this.
+- Keep match conditions and validations as simple, non-erroring CEL: `failurePolicy` is `Fail`,
+  and the ConfigMap policy matches every ConfigMap create before its match condition filters.
+- Restore policy drift by replacing the whole spec with an update after a direct read
+  (`ensureWritePolicyObject`, `createOrUpdateObject`); server-side apply keeps list entries owned
+  by other field managers. Same-named objects without the managed-resource label are reported,
+  never taken over, with one exception: the IstioCSR write policy and binding
+  (`cert-manager-istiocsr-placement`) are adopted by exact name, in place, while that policy is
+  enabled. Removal on opt-out still deletes only labeled objects.
+- Opt-outs (`DISABLE_ISTIOCSR_ADMISSION_POLICY`, `DISABLE_ISTIOCSR_CONFIGMAP_ADMISSION_POLICY`,
+  `DISABLE_ISTIOCSR_NAMESPACED_CONFIGMAP_RBAC`) are read once at startup
+  (`pkg/operator/istiocsr_admission_policy.go`); each affects only its own feature, and a value
+  that is not a boolean keeps the protection on.
+
 ## Secrets Handling (TrustManager `secretTargets`)
 
 - TrustManager's ability to write `Bundle` output to Secrets is gated by
