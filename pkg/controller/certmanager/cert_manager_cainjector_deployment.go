@@ -4,7 +4,6 @@ import (
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
 
-	configinformers "github.com/openshift/client-go/config/informers/externalversions"
 	"github.com/openshift/library-go/pkg/controller/factory"
 	"github.com/openshift/library-go/pkg/operator/events"
 	"github.com/openshift/library-go/pkg/operator/resource/resourceapply"
@@ -14,7 +13,6 @@ import (
 
 	"github.com/openshift/cert-manager-operator/pkg/operator/assets"
 	certmanoperatorinformers "github.com/openshift/cert-manager-operator/pkg/operator/informers/externalversions"
-	"github.com/openshift/cert-manager-operator/pkg/operator/utils"
 )
 
 const (
@@ -51,7 +49,7 @@ func NewCertManagerCAInjectorStaticResourcesController(operatorClient v1helpers.
 
 func NewCertManagerCAInjectorDeploymentController(operatorClient v1helpers.OperatorClientWithFinalizers,
 	certManagerOperatorInformers certmanoperatorinformers.SharedInformerFactory,
-	infraInformers utils.OptionalInformer[configinformers.SharedInformerFactory],
+	clusterInformers ClusterConfigInformers,
 	kubeClient kubernetes.Interface,
 	kubeInformersForTargetNamespace informers.SharedInformerFactory,
 	eventsRecorder events.Recorder, targetVersion string, versionRecorder status.VersionGetter,
@@ -63,7 +61,7 @@ func NewCertManagerCAInjectorDeploymentController(operatorClient v1helpers.Opera
 		certManagerCAInjectorDeploymentFile,
 		operatorClient,
 		certManagerOperatorInformers,
-		infraInformers,
+		clusterInformers,
 		kubeClient,
 		kubeInformersForTargetNamespace,
 		eventsRecorder,

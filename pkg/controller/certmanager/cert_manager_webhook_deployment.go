@@ -4,7 +4,6 @@ import (
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
 
-	configinformers "github.com/openshift/client-go/config/informers/externalversions"
 	"github.com/openshift/library-go/pkg/controller/factory"
 	"github.com/openshift/library-go/pkg/operator/events"
 	"github.com/openshift/library-go/pkg/operator/resource/resourceapply"
@@ -14,7 +13,6 @@ import (
 
 	"github.com/openshift/cert-manager-operator/pkg/operator/assets"
 	certmanoperatorinformers "github.com/openshift/cert-manager-operator/pkg/operator/informers/externalversions"
-	"github.com/openshift/cert-manager-operator/pkg/operator/utils"
 )
 
 const (
@@ -52,7 +50,7 @@ func NewCertManagerWebhookStaticResourcesController(operatorClient v1helpers.Ope
 
 func NewCertManagerWebhookDeploymentController(operatorClient v1helpers.OperatorClientWithFinalizers,
 	certManagerOperatorInformers certmanoperatorinformers.SharedInformerFactory,
-	infraInformers utils.OptionalInformer[configinformers.SharedInformerFactory],
+	clusterInformers ClusterConfigInformers,
 	kubeclient kubernetes.Interface,
 	kubeInformersForTargetNamespace informers.SharedInformerFactory,
 	eventsRecorder events.Recorder, targetVersion string, versionRecorder status.VersionGetter, trustedCAConfigmapName, cloudCredentialsSecretName string) factory.Controller {
@@ -62,7 +60,7 @@ func NewCertManagerWebhookDeploymentController(operatorClient v1helpers.Operator
 		certManagerWebhookDeploymentFile,
 		operatorClient,
 		certManagerOperatorInformers,
-		infraInformers,
+		clusterInformers,
 		kubeclient,
 		kubeInformersForTargetNamespace,
 		eventsRecorder,
