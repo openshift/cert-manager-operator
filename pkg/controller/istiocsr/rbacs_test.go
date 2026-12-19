@@ -163,8 +163,13 @@ func TestCreateOrApplyRBACResource(t *testing.T) {
 			preReq: func(r *Reconciler, m *fakes.FakeCtrlClient) {
 				m.ExistsCalls(func(ctx context.Context, ns types.NamespacedName, object client.Object) (bool, error) {
 					switch o := object.(type) {
+					case *rbacv1.ClusterRole:
+						role := testClusterRole()
+						role.SetName("cert-manager-istio-csr")
+						role.DeepCopyInto(o)
 					case *rbacv1.ClusterRoleBinding:
 						clusterRoleBinding := testClusterRoleBinding()
+						clusterRoleBinding.RoleRef.Name = "cert-manager-istio-csr"
 						clusterRoleBinding.Labels = nil
 						clusterRoleBinding.DeepCopyInto(o)
 					}
@@ -179,6 +184,7 @@ func TestCreateOrApplyRBACResource(t *testing.T) {
 				})
 			},
 			updateIstioCSR: func(i *v1alpha1.IstioCSR) {
+				i.Status.ClusterRole = "cert-manager-istio-csr"
 				i.Status.ClusterRoleBinding = "cert-manager-istio-csr-dfkhk"
 			},
 			wantErr: `failed to update /cert-manager-istio-csr-dfkhk clusterrolebinding resource: test client error`,
@@ -188,8 +194,13 @@ func TestCreateOrApplyRBACResource(t *testing.T) {
 			preReq: func(r *Reconciler, m *fakes.FakeCtrlClient) {
 				m.ExistsCalls(func(ctx context.Context, ns types.NamespacedName, object client.Object) (bool, error) {
 					switch o := object.(type) {
+					case *rbacv1.ClusterRole:
+						role := testClusterRole()
+						role.SetName("cert-manager-istio-csr")
+						role.DeepCopyInto(o)
 					case *rbacv1.ClusterRoleBinding:
 						clusterRoleBinding := testClusterRoleBinding()
+						clusterRoleBinding.RoleRef.Name = "cert-manager-istio-csr"
 						clusterRoleBinding.Labels = nil
 						clusterRoleBinding.DeepCopyInto(o)
 					}
@@ -197,6 +208,7 @@ func TestCreateOrApplyRBACResource(t *testing.T) {
 				})
 			},
 			updateIstioCSR: func(i *v1alpha1.IstioCSR) {
+				i.Status.ClusterRole = "cert-manager-istio-csr"
 				i.Status.ClusterRoleBinding = "cert-manager-istio-csr-dfkhk"
 			},
 			wantClusterRoleBindingName: "cert-manager-istio-csr-dfkhk",

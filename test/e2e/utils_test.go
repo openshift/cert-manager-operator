@@ -1008,3 +1008,29 @@ func pollTillConfigMapRemains(ctx context.Context, clientset kubernetes.Interfac
 	}
 	return err
 }
+
+// cleanupAllIstioCSROperands removes every IstioCSR CR so grpc tests can create a fresh operand.
+func cleanupAllIstioCSROperands(ctx context.Context, loader library.DynamicResourceLoader) error {
+	client := loader.DynamicClient.Resource(istiocsrSchema)
+	list, err := client.List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return err
+	}
+	for _, item := range list.Items {
+		ns := item.GetNamespace()
+		name := item.GetName()
+		if err := client.Namespace(ns).Delete(ctx, name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("delete IstioCSR %s/%s: %w", ns, name, err)
+		}
+	}
+	return wait.PollUntilContextTimeout(ctx, slowPollInterval, lowTimeout, true, func(context.Context) (bool, error) {
+		list, err := client.List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return false, err
+		}
+		if len(list.Items) == 0 {
+			return true, nil
+		}
+		return false, nil
+	})
+}

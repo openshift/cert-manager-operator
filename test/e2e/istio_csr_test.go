@@ -7,7 +7,6 @@ import (
 	"context"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"encoding/json"
 	"fmt"
 	"io"
 	"log"
@@ -27,24 +26,34 @@ import (
 	. "github.com/onsi/gomega"
 )
 
-// backOffLimit is the max retries for the Job
-const backOffLimit int32 = 10
-
-// istioCSRProtoURL links to proto for istio-csr API spec
-const istioCSRProtoURL = "https://raw.githubusercontent.com/istio/api/v1.24.1/security/v1alpha1/ca.proto"
-
 // configMapAbsenceTimeout is how long selector specs wait to confirm istio-ca-root-cert
 // stays absent in non-matching namespaces. Shorter than lowTimeout to avoid client-go
 // rate-limiter flakes near the end of a long poll window.
 const configMapAbsenceTimeout = 45 * time.Second
 
-type LogEntry struct {
-	CertChain []string `json:"certChain"`
-}
-
 var _ = Describe("Istio-CSR", Ordered, Label("TechPreview", "Feature:IstioCSR"), func() {
 	ctx := context.TODO()
 	var clientset *kubernetes.Clientset
+
+	generateCSR := func(namespace string) string {
+		csrTemplate := &x509.CertificateRequest{
+			Subject: pkix.Name{
+				Organization:       []string{"My Organization"},
+				OrganizationalUnit: []string{"IT Department"},
+				Country:            []string{"US"},
+				Locality:           []string{"Los Angeles"},
+				Province:           []string{"California"},
+			},
+			URIs: []*url.URL{
+				{Scheme: "spiffe", Host: "cluster.local", Path: fmt.Sprintf("/ns/%s/sa/cert-manager-istio-csr", namespace)},
+			},
+			SignatureAlgorithm: x509.SHA256WithRSA,
+		}
+
+		csr, err := library.GenerateCSR(csrTemplate)
+		Expect(err).Should(BeNil())
+		return csr
+	}
 
 	BeforeAll(func() {
 		var err error
@@ -57,6 +66,9 @@ var _ = Describe("Istio-CSR", Ordered, Label("TechPreview", "Feature:IstioCSR"),
 			"OPERATOR_LOG_LEVEL":         "6",
 		})
 		Expect(err).NotTo(HaveOccurred())
+
+		By("removing leftover IstioCSR operands from earlier suites in the same job")
+		Expect(cleanupAllIstioCSROperands(ctx, loader)).NotTo(HaveOccurred())
 	})
 
 	var ns *corev1.Namespace
@@ -67,9 +79,31 @@ var _ = Describe("Istio-CSR", Ordered, Label("TechPreview", "Feature:IstioCSR"),
 		Expect(err).NotTo(HaveOccurred(), "Operator is expected to be available")
 
 		By("creating a test namespace")
-		namespace, err := loader.CreateTestingNS("istio-system", true)
+		// Use a generated name: the real istio-system namespace may already exist when OSSM smoke tests run.
+		namespace, err := loader.CreateTestingNS("istio-csr-e2e", false)
 		Expect(err).NotTo(HaveOccurred())
 		ns = namespace
+
+		By("creating cluster issuer")
+		loader.CreateFromFile(testassets.ReadFile, filepath.Join("testdata", "self_signed", "cluster_issuer.yaml"), ns.Name)
+		DeferCleanup(func() {
+			loader.DeleteFromFile(testassets.ReadFile, filepath.Join("testdata", "self_signed", "cluster_issuer.yaml"), ns.Name)
+		})
+
+		By("issuing TLS certificate")
+		loader.CreateFromFile(testassets.ReadFile, filepath.Join("testdata", "self_signed", "certificate.yaml"), ns.Name)
+		DeferCleanup(func() {
+			loader.DeleteFromFile(testassets.ReadFile, filepath.Join("testdata", "self_signed", "certificate.yaml"), ns.Name)
+		})
+
+		err = waitForCertificateReadiness(ctx, "my-selfsigned-ca", ns.Name)
+		Expect(err).NotTo(HaveOccurred())
+
+		By("creating istio-ca issuer")
+		loader.CreateFromFile(testassets.ReadFile, filepath.Join("testdata", "istio", "istio_ca_issuer.yaml"), ns.Name)
+		DeferCleanup(func() {
+			loader.DeleteFromFile(testassets.ReadFile, filepath.Join("testdata", "istio", "istio_ca_issuer.yaml"), ns.Name)
+		})
 
 		DeferCleanup(func() {
 			By("deleting cluster-scoped RBAC resources of the istio-csr agent")
@@ -86,24 +120,11 @@ var _ = Describe("Istio-CSR", Ordered, Label("TechPreview", "Feature:IstioCSR"),
 	})
 
 	Context("grpc call istio.v1.auth.IstioCertificateService/CreateCertificate to istio-csr agent", func() {
-		It("should return cert-chain as response", func() {
-			serviceAccountName := "cert-manager-istio-csr"
-			grpcAppName := "grpcurl-istio-csr"
-
-			By("creating cluster issuer")
-			loader.CreateFromFile(testassets.ReadFile, filepath.Join("testdata", "self_signed", "cluster_issuer.yaml"), ns.Name)
-			defer loader.DeleteFromFile(testassets.ReadFile, filepath.Join("testdata", "self_signed", "cluster_issuer.yaml"), ns.Name)
-
-			By("issuing TLS certificate")
-			loader.CreateFromFile(testassets.ReadFile, filepath.Join("testdata", "self_signed", "certificate.yaml"), ns.Name)
-			defer loader.DeleteFromFile(testassets.ReadFile, filepath.Join("testdata", "self_signed", "certificate.yaml"), ns.Name)
-
-			err := waitForCertificateReadiness(ctx, "my-selfsigned-ca", ns.Name)
-			Expect(err).NotTo(HaveOccurred())
-
-			By("fetching proto file from api")
-			protoContent, err := library.FetchFileFromURL(istioCSRProtoURL)
+		BeforeEach(func() {
+			By("reading proto file from testdata")
+			protoBytes, err := testassets.ReadFile("testdata/ca.proto")
 			Expect(err).Should(BeNil())
+			protoContent := string(protoBytes)
 			Expect(protoContent).NotTo(BeEmpty())
 
 			By("creating proto config map")
@@ -118,46 +139,31 @@ var _ = Describe("Istio-CSR", Ordered, Label("TechPreview", "Feature:IstioCSR"),
 			}
 			_, err = clientset.CoreV1().ConfigMaps(ns.Name).Create(ctx, configMap, metav1.CreateOptions{})
 			Expect(err).Should(BeNil())
-			defer clientset.CoreV1().ConfigMaps(ns.Name).Delete(ctx, configMap.Name, metav1.DeleteOptions{})
+			DeferCleanup(func() {
+				clientset.CoreV1().ConfigMaps(ns.Name).Delete(ctx, configMap.Name, metav1.DeleteOptions{})
+			})
+		})
 
-			By("creating istio-ca issuer")
-			loader.CreateFromFile(testassets.ReadFile, filepath.Join("testdata", "istio", "istio_ca_issuer.yaml"), ns.Name)
-			defer loader.DeleteFromFile(testassets.ReadFile, filepath.Join("testdata", "istio", "istio_ca_issuer.yaml"), ns.Name)
+		It("should return cert-chain as response", func() {
+			serviceAccountName := "cert-manager-istio-csr"
+			grpcAppName := "grpcurl-istio-csr"
 
 			By("creating istiocsr.operator.openshift.io resource")
-			loader.CreateFromFile(testassets.ReadFile, filepath.Join("testdata", "istio", "istio_csr.yaml"), ns.Name)
-			defer loader.DeleteFromFile(testassets.ReadFile, filepath.Join("testdata", "istio", "istio_csr.yaml"), ns.Name)
+			loader.CreateFromFile(AssetFunc(testassets.ReadFile).WithTemplateValues(
+				istioCSRConfigForNS(ns.Name, IstioCSRConfig{}),
+			), istioCSROperandManifest, ns.Name)
+			defer loader.DeleteFromFile(AssetFunc(testassets.ReadFile).WithTemplateValues(
+				istioCSRConfigForNS(ns.Name, IstioCSRConfig{}),
+			), istioCSROperandManifest, ns.Name)
 
-			By("poll till cert-manager-istio-csr deployment is available")
-			err = pollTillDeploymentAvailable(ctx, clientset, ns.Name, "cert-manager-istio-csr")
-			Expect(err).Should(BeNil())
-
-			By("poll till istiocsr object is available")
-			istioCSRStatus, err := pollTillIstioCSRAvailable(ctx, loader, ns.Name, "default")
-			Expect(err).Should(BeNil())
+			istioCSRStatus := expectIstioCSROperandReady(ctx, clientset, loader, ns.Name)
 
 			By("poll till the service account is available")
-			err = pollTillServiceAccountAvailable(ctx, clientset, ns.Name, serviceAccountName)
+			err := pollTillServiceAccountAvailable(ctx, clientset, ns.Name, serviceAccountName)
 			Expect(err).Should(BeNil())
 
 			By("generate csr request")
-
-			csrTemplate := &x509.CertificateRequest{
-				Subject: pkix.Name{
-					Organization:       []string{"My Organization"},
-					OrganizationalUnit: []string{"IT Department"},
-					Country:            []string{"US"},
-					Locality:           []string{"Los Angeles"},
-					Province:           []string{"California"},
-				},
-				URIs: []*url.URL{
-					{Scheme: "spiffe", Host: "cluster.local", Path: "/ns/istio-system/sa/cert-manager-istio-csr"},
-				},
-				SignatureAlgorithm: x509.SHA256WithRSA,
-			}
-
-			csr, err := library.GenerateCSR(csrTemplate)
-			Expect(err).Should(BeNil())
+			csr := generateCSR(ns.Name)
 
 			By("creating an grpcurl job")
 			loader.CreateFromFile(AssetFunc(testassets.ReadFile).WithTemplateValues(
@@ -166,8 +172,10 @@ var _ = Describe("Istio-CSR", Ordered, Label("TechPreview", "Feature:IstioCSR"),
 					IstioCSRStatus:            istioCSRStatus,
 				},
 			), filepath.Join("testdata", "istio", "grpcurl_job.yaml"), ns.Name)
-			policy := metav1.DeletePropagationBackground
-			defer clientset.BatchV1().Jobs(ns.Name).Delete(ctx, grpcAppName, metav1.DeleteOptions{PropagationPolicy: &policy})
+			DeferCleanup(func() {
+				policy := metav1.DeletePropagationBackground
+				clientset.BatchV1().Jobs(ns.Name).Delete(ctx, grpcAppName, metav1.DeleteOptions{PropagationPolicy: &policy})
+			})
 
 			By("waiting for the job to be completed")
 			err = pollTillJobCompleted(ctx, clientset, ns.Name, grpcAppName)
@@ -191,14 +199,12 @@ var _ = Describe("Istio-CSR", Ordered, Label("TechPreview", "Feature:IstioCSR"),
 			req := clientset.CoreV1().Pods(ns.Name).GetLogs(succeededPodName, &corev1.PodLogOptions{})
 			logs, err := req.Stream(context.TODO())
 			Expect(err).Should(BeNil())
-
 			defer logs.Close()
 
 			logData, err := io.ReadAll(logs)
 			Expect(err).Should(BeNil())
 
-			var entry LogEntry
-			err = json.Unmarshal(logData, &entry)
+			entry, err := parseGRPCurlLogEntry(logData)
 			Expect(err).Should(BeNil())
 			Expect(entry.CertChain).ShouldNot(BeEmpty())
 
@@ -207,7 +213,6 @@ var _ = Describe("Istio-CSR", Ordered, Label("TechPreview", "Feature:IstioCSR"),
 				err = library.ValidateCertificate(certPEM, "my-selfsigned-ca")
 				Expect(err).Should(BeNil())
 			}
-
 		})
 	})
 
@@ -224,8 +229,6 @@ var _ = Describe("Istio-CSR", Ordered, Label("TechPreview", "Feature:IstioCSR"),
 		}
 
 		BeforeEach(func() {
-			createIstioCSRIssuerChain(ns.Name)
-
 			By("creating test namespaces with different labels")
 			namespacesToCreate := []*corev1.Namespace{
 				{
@@ -529,7 +532,6 @@ var _ = Describe("Istio-CSR", Ordered, Label("TechPreview", "Feature:IstioCSR"),
 
 		BeforeAll(func() {
 			skipUnlessAdmissionPolicyAPIServed(clientset)
-			createIstioCSRIssuerChain(ns.Name)
 			By("creating istiocsr.operator.openshift.io resource")
 			loader.CreateFromFile(AssetFunc(testassets.ReadFile).WithTemplateValues(istioCSRConfigForNS(ns.Name, IstioCSRConfig{})), istioCSROperandManifest, ns.Name)
 			istioCSRStatus := expectIstioCSROperandReady(ctx, clientset, loader, ns.Name)
