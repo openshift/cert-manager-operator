@@ -27,6 +27,9 @@ func TestClusterTLSProfileArgs(t *testing.T) {
 		wantErrContains string
 		wantArgsNil     bool
 		wantContains    []string
+		// wantCurve is the expected --serving-tls-curve-preferences value;
+		// empty means the flag must be absent.
+		wantCurve string
 	}{
 		{
 			name: "Honor false skips cluster TLS profile",
@@ -84,6 +87,38 @@ func TestClusterTLSProfileArgs(t *testing.T) {
 			wantContains: []string{
 				"--serving-tls-min-version=VersionTLS12",
 			},
+		},
+		{
+			name: "StrictAllComponents with Custom groups sets curve preferences",
+			tlsConfig: func(t *testing.T) TLSConfig {
+				return TLSConfig{
+					Adherence: configv1.TLSAdherencePolicyStrictAllComponents,
+					Honor:     true,
+					Spec: mustEffectiveSpec(t, &configv1.TLSSecurityProfile{
+						Type: configv1.TLSProfileCustomType,
+						Custom: &configv1.CustomTLSProfile{TLSProfileSpec: configv1.TLSProfileSpec{
+							MinTLSVersion: configv1.VersionTLS13,
+							Groups:        []configv1.TLSGroup{configv1.TLSGroupSecP384r1MLKEM1024},
+						}},
+					}),
+				}
+			},
+			wantContains: []string{"--serving-tls-min-version=VersionTLS13"},
+			wantCurve:    "4589",
+		},
+		{
+			name: "Honor false with Custom groups skips curve preferences",
+			tlsConfig: func(t *testing.T) TLSConfig {
+				return TLSConfig{
+					Adherence: configv1.TLSAdherencePolicyLegacyAdheringComponentsOnly,
+					Honor:     false,
+					Spec: &configv1.TLSProfileSpec{
+						MinTLSVersion: configv1.VersionTLS13,
+						Groups:        []configv1.TLSGroup{configv1.TLSGroupSecP384r1MLKEM1024},
+					},
+				}
+			},
+			wantArgsNil: true,
 		},
 		{
 			name: "Old profile is rejected before rollout",
@@ -162,10 +197,17 @@ func TestClusterTLSProfileArgs(t *testing.T) {
 					t.Errorf("expected to find %q in args, got %#v", want, args)
 				}
 			}
+			var curves []string
 			for _, arg := range args {
-				if strings.HasPrefix(arg, "--serving-tls-curve-preferences=") {
-					t.Errorf("curve preferences must be left unset, got %q", arg)
+				if v, ok := strings.CutPrefix(arg, tlsprofile.IstioCSRCurveArgKey+"="); ok {
+					curves = append(curves, v)
 				}
+			}
+			switch {
+			case tt.wantCurve == "" && len(curves) > 0:
+				t.Errorf("curve preferences must be left unset, got %v", curves)
+			case tt.wantCurve != "" && (len(curves) != 1 || curves[0] != tt.wantCurve):
+				t.Errorf("curve preferences = %v, want [%s]", curves, tt.wantCurve)
 			}
 		})
 	}

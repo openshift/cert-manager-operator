@@ -11,9 +11,9 @@ import (
 
 // ClientTLSConfig returns a tls.Config for outbound HTTPS/TLS clients using the same
 // minimum protocol version and cipher suites as the given resolved TLS profile spec
-// (typically from apiserver.config.openshift.io/cluster). Curve preferences are left
-// unset so Go's default groups apply, matching cert-manager operands. TLSProfileSpec
-// has no groups field in the vendored API yet.
+// (typically from apiserver.config.openshift.io/cluster). CurvePreferences follows
+// spec.Groups (see CurvePreferences); when unset, Go's default groups apply,
+// including the hybrid post-quantum ML-KEM groups.
 func ClientTLSConfig(spec *configv1.TLSProfileSpec, rootCAs *x509.CertPool) (*tls.Config, error) {
 	if spec == nil {
 		return nil, fmt.Errorf("TLS profile spec is nil")
@@ -26,6 +26,7 @@ func ClientTLSConfig(spec *configv1.TLSProfileSpec, rootCAs *x509.CertPool) (*tl
 		RootCAs:            rootCAs,
 		MinVersion:         minVer,
 		InsecureSkipVerify: false,
+		CurvePreferences:   CurvePreferences(spec),
 	}
 	if minVer == tls.VersionTLS13 {
 		return tlsConfig, nil
