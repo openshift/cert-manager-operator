@@ -27,7 +27,7 @@ Follow the instructions below to let Cert Manager Operator trust a custom Certif
     oc set env deployment/cert-manager-operator-controller-manager TRUSTED_CA_CONFIGMAP_NAME=trusted-ca 
     `
 
-3.  Wait for the operator deployment to finish the rollout and verify that CA bundle is added to the existing controller:
+3.  Wait for the operator deployment to finish the rollout and verify that the CA bundle is added to the existing controller:
 
     ```bash
     oc get deployment -n cert-manager cert-manager -o=jsonpath={.spec.template.spec.'containers[0].volumeMounts'} | jq
