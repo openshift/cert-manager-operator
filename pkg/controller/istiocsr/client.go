@@ -31,8 +31,8 @@ type ctrlClient interface {
 	Exists(context.Context, client.ObjectKey, client.Object) (bool, error)
 }
 
-func NewClient(m manager.Manager) (ctrlClient, error) {
-	c, err := BuildCustomClient(m)
+func NewClient(m manager.Manager, admissionAPIAvailable bool) (ctrlClient, error) {
+	c, err := BuildCustomClient(m, admissionAPIAvailable)
 	if err != nil {
 		return nil, fmt.Errorf("failed to build custom client: %w", err)
 	}

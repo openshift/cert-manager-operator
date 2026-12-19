@@ -35,6 +35,9 @@ const (
 	certmanagerCAinjectorDeployment = "cert-manager-cainjector"
 
 	operandNamespace = "cert-manager"
+
+	operatorNamespace      = "cert-manager-operator"
+	operatorDeploymentName = "cert-manager-operator-controller-manager"
 )
 
 var (

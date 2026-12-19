@@ -21,10 +21,32 @@ type CertificateConfig struct {
 	DNSName string
 }
 
-// IstioCSRConfig customizes the fields in a job spec
+// IstioCSRGRPCurlJobConfig customizes the fields in a job spec
 type IstioCSRGRPCurlJobConfig struct {
 	CertificateSigningRequest string
 	IstioCSRStatus            v1alpha1.IstioCSRStatus
+}
+
+const istioCSROperandManifest = "testdata/istio/istio_csr_template.yaml"
+
+// IstioCSRConfig customizes the IstioCSR operand manifest.
+// IstioNamespace is spec.istioCSRConfig.istio.namespace; it must match the test
+// namespace where the istio-ca Issuer is created.
+type IstioCSRConfig struct {
+	Namespace                       string
+	IstioNamespace                  string
+	ClusterID                       string
+	IstioDataPlaneNamespaceSelector string
+}
+
+func istioCSRConfigForNS(namespace string, overrides IstioCSRConfig) IstioCSRConfig {
+	if overrides.Namespace == "" {
+		overrides.Namespace = namespace
+	}
+	if overrides.IstioNamespace == "" {
+		overrides.IstioNamespace = namespace
+	}
+	return overrides
 }
 
 // replaceWithTemplate puts field values from a template struct

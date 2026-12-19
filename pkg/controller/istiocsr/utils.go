@@ -4,11 +4,14 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"strings"
 
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/serializer"
 	"k8s.io/apimachinery/pkg/types"
@@ -248,10 +251,25 @@ func hasObjectChanged(desired, fetched client.Object) bool {
 		objectModified = serviceSpecModified(desired.(*corev1.Service), fetched.(*corev1.Service))
 	case *corev1.ConfigMap:
 		objectModified = configMapDataModified(desired.(*corev1.ConfigMap), fetched.(*corev1.ConfigMap))
+	case *admissionregistrationv1.ValidatingAdmissionPolicy:
+		objectModified = admissionPolicySpecModified(desired.(*admissionregistrationv1.ValidatingAdmissionPolicy), fetched.(*admissionregistrationv1.ValidatingAdmissionPolicy))
+	case *admissionregistrationv1.ValidatingAdmissionPolicyBinding:
+		objectModified = admissionPolicyBindingSpecModified(desired.(*admissionregistrationv1.ValidatingAdmissionPolicyBinding), fetched.(*admissionregistrationv1.ValidatingAdmissionPolicyBinding))
 	default:
 		panic(fmt.Sprintf("unsupported object type: %T", desired))
 	}
 	return objectModified || objectMetadataModified(desired, fetched)
+}
+
+// roleBindingRefChanged reports whether desired and fetched are RoleBindings with different
+// roleRefs. Other object types never report a change.
+func roleBindingRefChanged(desired, fetched client.Object) bool {
+	desiredBinding, ok := desired.(*rbacv1.RoleBinding)
+	if !ok {
+		return false
+	}
+	fetchedBinding, ok := fetched.(*rbacv1.RoleBinding)
+	return ok && rbacRoleBindingRefModified(desiredBinding, fetchedBinding)
 }
 
 func objectMetadataModified(desired, fetched client.Object) bool {
@@ -380,7 +398,33 @@ func validateIstioCSRConfig(istiocsr *v1alpha1.IstioCSR) error {
 	if istiocsr.Spec.IstioCSRConfig.CertManager == nil {
 		return fmt.Errorf("spec.istioCSRConfig.certManager config cannot be empty")
 	}
+	if _, err := dataPlaneNamespaceSelector(istiocsr); err != nil {
+		return err
+	}
 	return nil
+}
+
+// namespaceSelectorConfigured reports whether istioDataPlaneNamespaceSelector limits the
+// namespaces where the operand creates the istio-ca-root-cert ConfigMap. A blank value selects
+// every namespace, the same as an unset one.
+func namespaceSelectorConfigured(istiocsr *v1alpha1.IstioCSR) bool {
+	if istiocsr == nil || istiocsr.Spec.IstioCSRConfig == nil {
+		return false
+	}
+	return strings.TrimSpace(istiocsr.Spec.IstioCSRConfig.IstioDataPlaneNamespaceSelector) != ""
+}
+
+// dataPlaneNamespaceSelector parses istioDataPlaneNamespaceSelector with the label selector
+// syntax the operand uses. It returns nil when the selector is not configured.
+func dataPlaneNamespaceSelector(istiocsr *v1alpha1.IstioCSR) (labels.Selector, error) {
+	if !namespaceSelectorConfigured(istiocsr) {
+		return nil, nil
+	}
+	selector, err := labels.Parse(istiocsr.Spec.IstioCSRConfig.IstioDataPlaneNamespaceSelector)
+	if err != nil {
+		return nil, fmt.Errorf("spec.istioCSRConfig.istioDataPlaneNamespaceSelector is not a valid label selector: %w", err)
+	}
+	return selector, nil
 }
 
 func (r *Reconciler) updateCondition(istiocsr *v1alpha1.IstioCSR, prependErr error) error {

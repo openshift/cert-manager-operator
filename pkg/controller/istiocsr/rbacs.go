@@ -18,9 +18,32 @@ const (
 )
 
 func (r *Reconciler) createOrApplyRBACResource(istiocsr *v1alpha1.IstioCSR, resourceLabels map[string]string, istioCSRCreateRecon bool) error {
-	serviceAccount := decodeServiceAccountObjBytes(assets.MustAsset(serviceAccountAssetName)).GetName()
+	serviceAccount := operandServiceAccountName()
 
-	clusterRoleName, err := r.createOrApplyClusterRoles(istiocsr, resourceLabels, istioCSRCreateRecon)
+	selector, err := dataPlaneNamespaceSelector(istiocsr)
+	if err != nil {
+		return NewIrrecoverableError(err, "%s/%s configuration validation failed", istiocsr.GetNamespace(), istiocsr.GetName())
+	}
+
+	// Namespace-scoped ConfigMap RBAC can be turned off with DisableIstioCSRNamespacedRBACEnvVarName.
+	// The CR selector still drives the operand --configmap-namespace-selector argument.
+	namespaceScopedConfigMaps := selector != nil && !r.admissionPolicy.NamespacedRBACDisabled
+
+	// With istioDataPlaneNamespaceSelector set, ConfigMap create, get and update are granted
+	// only in the selected namespaces. Those grants are created before the ClusterRole drops
+	// its cluster-wide ConfigMap write rules, so the running operand keeps access in the
+	// selected namespaces across the update.
+	var staleCleanupErr error
+	if namespaceScopedConfigMaps {
+		grantErr, cleanupErr := r.createOrApplyNamespacedConfigMapRBAC(istiocsr, selector, serviceAccount, resourceLabels)
+		if grantErr != nil {
+			r.log.Error(grantErr, "failed to reconcile namespace-scoped configmap rbac resources")
+			return joinReconcileErrors(grantErr, cleanupErr)
+		}
+		staleCleanupErr = cleanupErr
+	}
+
+	clusterRoleName, err := r.createOrApplyClusterRoles(istiocsr, resourceLabels, istioCSRCreateRecon, namespaceScopedConfigMaps)
 	if err != nil {
 		r.log.Error(err, "failed to reconcile clusterrole resource")
 		return err
@@ -51,11 +74,26 @@ func (r *Reconciler) createOrApplyRBACResource(istiocsr *v1alpha1.IstioCSR, reso
 		return err
 	}
 
+	// Without namespace-scoped ConfigMap RBAC the ClusterRole grants ConfigMap writes in every
+	// namespace again, so namespace-scoped grants left from an earlier selector (or before the
+	// opt-out) are removed once cluster-wide access is restored.
+	if !namespaceScopedConfigMaps {
+		if err := r.deleteStaleNamespacedConfigMapRBAC(istiocsr, nil); err != nil {
+			r.log.Error(err, "failed to remove namespace-scoped configmap rbac resources")
+			return err
+		}
+	}
+
+	// Narrowing already ran when grants succeeded; still surface cleanup failure for retry.
+	if staleCleanupErr != nil {
+		r.log.Error(staleCleanupErr, "failed to remove stale namespace-scoped configmap rbac resources")
+		return staleCleanupErr
+	}
 	return nil
 }
 
-func (r *Reconciler) createOrApplyClusterRoles(istiocsr *v1alpha1.IstioCSR, resourceLabels map[string]string, istioCSRCreateRecon bool) (string, error) {
-	desired := r.getClusterRoleObject(istiocsr.GetNamespace(), resourceLabels)
+func (r *Reconciler) createOrApplyClusterRoles(istiocsr *v1alpha1.IstioCSR, resourceLabels map[string]string, istioCSRCreateRecon, namespaceScopedConfigMaps bool) (string, error) {
+	desired := r.getClusterRoleObject(istiocsr.GetNamespace(), resourceLabels, namespaceScopedConfigMaps)
 
 	var (
 		exist    bool
@@ -102,6 +140,9 @@ func (r *Reconciler) createOrApplyClusterRoles(istiocsr *v1alpha1.IstioCSR, reso
 	}
 	if exist && hasObjectChanged(desired, fetched) {
 		r.log.V(1).Info("clusterrole has been modified, updating to desired state", "name", roleName)
+		// desired is built with GenerateName for create; for update the name must match the live object.
+		desired.SetName(fetched.GetName())
+		desired.SetGenerateName("")
 		if err := r.UpdateWithRetry(r.ctx, desired); err != nil {
 			return "", FromClientError(err, "failed to update %s clusterrole resource", roleName)
 		}
@@ -122,8 +163,14 @@ func (r *Reconciler) createOrApplyClusterRoles(istiocsr *v1alpha1.IstioCSR, reso
 	return roleName, nil
 }
 
-func (r *Reconciler) getClusterRoleObject(istioCSRNamespace string, resourceLabels map[string]string) *rbacv1.ClusterRole {
+// getClusterRoleObject returns the operand ClusterRole. When namespaceScopedConfigMaps is true,
+// the ConfigMap rules are reduced to cluster-wide list and watch, which the operand's ConfigMap
+// informer needs; ConfigMap create, get and update are then granted per selected namespace.
+func (r *Reconciler) getClusterRoleObject(istioCSRNamespace string, resourceLabels map[string]string, namespaceScopedConfigMaps bool) *rbacv1.ClusterRole {
 	clusterRole := decodeClusterRoleObjBytes(assets.MustAsset(clusterRoleAssetName))
+	if namespaceScopedConfigMaps {
+		clusterRole.Rules = clusterRoleRulesForNamespaceScopedConfigMaps(clusterRole.Rules)
+	}
 	updateToUseGenerateName(clusterRole)
 	updateResourceLabelsWithIstioMapperLabels(clusterRole, istioCSRNamespace, resourceLabels)
 	return clusterRole
