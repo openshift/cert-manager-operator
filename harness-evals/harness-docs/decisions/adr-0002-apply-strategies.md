@@ -16,6 +16,9 @@ Documenting a single “we use SSA everywhere” claim is a known hallucination 
 2. IstioCSR keeps Create+Update until explicitly migrated.  
 3. **New controller-runtime operand reconcilers must follow TrustManager SSA** (`Patch` + `client.Apply` + `FieldOwner` + `ForceOwnership`).  
 4. Status updates for IstioCSR/TrustManager may still use `UpdateWithRetry` on the CR object.
+5. Exception: the IstioCSR admission policy reconciler restores drift with a full-spec `Update`
+   after a direct read, because SSA keeps list entries owned by other field managers
+   (see `security-guidelines.md`, Admission Policies).
 
 ## Consequences
 

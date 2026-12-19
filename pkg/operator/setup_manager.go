@@ -83,6 +83,13 @@ var istioCSRManagedResources = []client.Object{
 	&networkingv1.NetworkPolicy{},
 }
 
+// istioCSRAdmissionPolicyResources are the admission policy types managed for IstioCSR. They are
+// cached with the managed-resource label filter only when the cluster serves them.
+var istioCSRAdmissionPolicyResources = []client.Object{
+	&admissionregistrationv1.ValidatingAdmissionPolicy{},
+	&admissionregistrationv1.ValidatingAdmissionPolicyBinding{},
+}
+
 // trustManagerManagedResources defines the resources managed by the TrustManager controller.
 // These resources will be watched with a label selector filter.
 //
@@ -144,6 +151,11 @@ type ControllerConfig struct {
 	EnableTrustManager          bool
 	EnableHTTP01Proxy           bool
 	EnableApproverPolicyManager bool
+
+	// IstioCSRAdmissionPolicy holds the IstioCSR admission policy settings. It is used only
+	// when EnableIstioCSR is true.
+	IstioCSRAdmissionPolicy istiocsr.AdmissionPolicyConfig
+
 	// APIServerServed is set from a single discovery pass in RunOperator.
 	// False (the zero value) skips APIServer cache entries and watches.
 	APIServerServed bool
@@ -220,7 +232,7 @@ func newControllerManager(restConfig *rest.Config, config ControllerConfig, opts
 
 	// Setup enabled controllers
 	if config.EnableIstioCSR {
-		if err := setupIstioCSRController(mgr); err != nil {
+		if err := setupIstioCSRController(mgr, config.IstioCSRAdmissionPolicy); err != nil {
 			return nil, err
 		}
 	}
@@ -249,8 +261,9 @@ func newControllerManager(restConfig *rest.Config, config ControllerConfig, opts
 
 // setupIstioCSRController creates and registers the IstioCSR controller with the manager.
 // It reads the cluster TLS profile once at startup; subsequent changes trigger an
-// operator restart via SecurityProfileWatcher.
-func setupIstioCSRController(mgr ctrl.Manager) error {
+// operator restart via SecurityProfileWatcher. When the ValidatingAdmissionPolicy API is
+// served, it also registers the controller for the IstioCSR create/update admission policy.
+func setupIstioCSRController(mgr ctrl.Manager, admissionPolicy istiocsr.AdmissionPolicyConfig) error {
 	setupLog.Info("setting up controller", "name", istiocsr.ControllerName)
 
 	tlsConfig, err := resolveIstioCSRTLSConfig(mgr.GetAPIReader())
@@ -258,12 +271,24 @@ func setupIstioCSRController(mgr ctrl.Manager) error {
 		return fmt.Errorf("failed to resolve TLS config for %s: %w", istiocsr.ControllerName, err)
 	}
 
-	r, err := istiocsr.New(mgr, tlsConfig)
+	r, err := istiocsr.New(mgr, tlsConfig, admissionPolicy)
 	if err != nil {
 		return fmt.Errorf("failed to create %s reconciler object: %w", istiocsr.ControllerName, err)
 	}
 	if err := r.SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("failed to create %s controller: %w", istiocsr.ControllerName, err)
+	}
+
+	if !admissionPolicy.APIAvailable {
+		return nil
+	}
+	setupLog.Info("setting up controller", "name", istiocsr.AdmissionPolicyControllerName)
+	policyReconciler, err := istiocsr.NewAdmissionPolicyReconciler(mgr, admissionPolicy)
+	if err != nil {
+		return fmt.Errorf("failed to create %s reconciler object: %w", istiocsr.AdmissionPolicyControllerName, err)
+	}
+	if err := policyReconciler.SetupWithManager(mgr); err != nil {
+		return fmt.Errorf("failed to create %s controller: %w", istiocsr.AdmissionPolicyControllerName, err)
 	}
 	return nil
 }
@@ -364,6 +389,14 @@ func buildCacheObjectList(config ControllerConfig) (map[client.Object]cache.ByOb
 	if config.EnableIstioCSR {
 		if err := addControllerCacheConfig(objectList, istiocsr.RequestEnqueueLabelValue, istioCSRManagedResources); err != nil {
 			return nil, fmt.Errorf("failed to configure IstioCSR cache: %w", err)
+		}
+		// Informers for the admission policy types start only when the API is served;
+		// otherwise the cache would fail to sync. Opt-out env vars that disable installing
+		// a policy still need these informers so the controllers can delete managed objects.
+		if config.IstioCSRAdmissionPolicy.APIAvailable {
+			if err := addControllerCacheConfig(objectList, istiocsr.RequestEnqueueLabelValue, istioCSRAdmissionPolicyResources); err != nil {
+				return nil, fmt.Errorf("failed to configure IstioCSR admission policy cache: %w", err)
+			}
 		}
 		// IstioCSR CR - no label filter needed
 		objectList[&v1alpha1.IstioCSR{}] = cache.ByObject{}
