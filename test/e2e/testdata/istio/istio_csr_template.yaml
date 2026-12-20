@@ -1,0 +1,23 @@
+apiVersion: operator.openshift.io/v1alpha1
+kind: IstioCSR
+metadata:
+  name: default
+  namespace: {{.Namespace}}
+spec:
+  istioCSRConfig:
+    certManager:
+      issuerRef:
+        group: cert-manager.io
+        kind: Issuer
+        name: istio-ca
+    istio:
+      namespace: {{.IstioNamespace}}
+{{- if .IstioDataPlaneNamespaceSelector}}
+    istioDataPlaneNamespaceSelector: "{{.IstioDataPlaneNamespaceSelector}}"
+{{- end}}
+    istiodTLSConfig:
+      trustDomain: cluster.local
+{{- if .ClusterID}}
+    server:
+      clusterID: {{.ClusterID}}
+{{- end}}

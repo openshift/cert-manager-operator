@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
@@ -15,12 +16,14 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/selection"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/record"
 
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -50,36 +53,36 @@ type Reconciler struct {
 	eventRecorder record.EventRecorder
 	log           logr.Logger
 	scheme        *runtime.Scheme
+	// admissionPolicy holds the admission policy settings resolved at operator startup.
+	admissionPolicy AdmissionPolicyConfig
+	// apiReader reads objects directly from the API server, bypassing the label-filtered cache.
+	apiReader objectReader
 }
 
 // +kubebuilder:rbac:groups=operator.openshift.io,resources=istiocsrs,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups=operator.openshift.io,resources=istiocsrs/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=operator.openshift.io,resources=istiocsrs/finalizers,verbs=update
+// +kubebuilder:rbac:groups=admissionregistration.k8s.io,resources=validatingadmissionpolicies;validatingadmissionpolicybindings,verbs=create;list;watch
+// +kubebuilder:rbac:groups=admissionregistration.k8s.io,resources=validatingadmissionpolicies;validatingadmissionpolicybindings,resourceNames=cert-manager-istiocsr-cluster-admin-writes;cert-manager-istio-csr-configmap-create,verbs=get;update;delete
 
-// New returns a new Reconciler instance.
-func New(mgr ctrl.Manager) (*Reconciler, error) {
-	c, err := NewClient(mgr)
-	if err != nil {
-		return nil, err
-	}
-	return &Reconciler{
-		ctrlClient:    c,
-		ctx:           context.Background(),
-		eventRecorder: mgr.GetEventRecorderFor(ControllerName),
-		log:           ctrl.Log.WithName(ControllerName),
-		scheme:        mgr.GetScheme(),
-	}, nil
-}
+// NewCacheBuilder returns a manager NewCache func configured with label selectors for
+// managed resources. Watches and reconciler reads then share the same cache, avoiding the
+// CM-735 dual-cache race where a create was enqueued from the manager cache but Get used a
+// separate custom cache that had not synced yet.
+//
+// admissionAPIAvailable must match discovery at manager construction time: VAP types are only
+// registered when the API is served (e.g. absent on OCP 4.16).
+func NewCacheBuilder(admissionAPIAvailable bool) func(*rest.Config, cache.Options) (cache.Cache, error) {
+	return func(config *rest.Config, opts cache.Options) (cache.Cache, error) {
+		managedResourceLabelReq, err := labels.NewRequirement(requestEnqueueLabelKey, selection.Equals, []string{requestEnqueueLabelValue})
+		if err != nil {
+			return nil, fmt.Errorf("invalid cache label requirement for %q: %w", requestEnqueueLabelKey, err)
+		}
+		managedResourceLabelReqSelector := labels.NewSelector().Add(*managedResourceLabelReq)
 
-func BuildCustomClient(mgr ctrl.Manager) (client.Client, error) {
-	managedResourceLabelReq, _ := labels.NewRequirement(requestEnqueueLabelKey, selection.Equals, []string{requestEnqueueLabelValue})
-	managedResourceLabelReqSelector := labels.NewSelector().Add(*managedResourceLabelReq)
-
-	customCacheOpts := cache.Options{
-		HTTPClient: mgr.GetHTTPClient(),
-		Scheme:     mgr.GetScheme(),
-		Mapper:     mgr.GetRESTMapper(),
-		ByObject: map[client.Object]cache.ByObject{
+		opts.ByObject = map[client.Object]cache.ByObject{
+			// Explicitly include IstioCSR so the manager cache watches and syncs all IstioCSR objects.
+			&v1alpha1.IstioCSR{}: {},
 			&certmanagerv1.Certificate{}: {
 				Label: managedResourceLabelReqSelector,
 			},
@@ -104,71 +107,36 @@ func BuildCustomClient(mgr ctrl.Manager) (client.Client, error) {
 			&corev1.ServiceAccount{}: {
 				Label: managedResourceLabelReqSelector,
 			},
-		},
-		ReaderFailOnMissingInformer: true,
+		}
+		if admissionAPIAvailable {
+			opts.ByObject[&admissionregistrationv1.ValidatingAdmissionPolicy{}] = cache.ByObject{
+				Label: managedResourceLabelReqSelector,
+			}
+			opts.ByObject[&admissionregistrationv1.ValidatingAdmissionPolicyBinding{}] = cache.ByObject{
+				Label: managedResourceLabelReqSelector,
+			}
+		}
+
+		return cache.New(config, opts)
 	}
-	customCache, err := cache.New(mgr.GetConfig(), customCacheOpts)
+}
+
+// New returns a new Reconciler instance.
+// admissionPolicy is resolved once at operator startup from discovery and the operator environment.
+func New(mgr ctrl.Manager, admissionPolicy AdmissionPolicyConfig) (*Reconciler, error) {
+	c, err := NewClient(mgr)
 	if err != nil {
 		return nil, err
 	}
-	if _, err = customCache.GetInformer(context.Background(), &v1alpha1.IstioCSR{}); err != nil {
-		return nil, err
-	}
-	if _, err = customCache.GetInformer(context.Background(), &certmanagerv1.Certificate{}); err != nil {
-		return nil, err
-	}
-	if _, err = customCache.GetInformer(context.Background(), &appsv1.Deployment{}); err != nil {
-		return nil, err
-	}
-	if _, err = customCache.GetInformer(context.Background(), &rbacv1.ClusterRole{}); err != nil {
-		return nil, err
-	}
-	if _, err = customCache.GetInformer(context.Background(), &rbacv1.ClusterRoleBinding{}); err != nil {
-		return nil, err
-	}
-	if _, err = customCache.GetInformer(context.Background(), &rbacv1.Role{}); err != nil {
-		return nil, err
-	}
-	if _, err = customCache.GetInformer(context.Background(), &rbacv1.RoleBinding{}); err != nil {
-		return nil, err
-	}
-	if _, err = customCache.GetInformer(context.Background(), &corev1.Service{}); err != nil {
-		return nil, err
-	}
-	if _, err = customCache.GetInformer(context.Background(), &corev1.ServiceAccount{}); err != nil {
-		return nil, err
-	}
-	if _, err = customCache.GetInformer(context.Background(), &corev1.Secret{}); err != nil {
-		return nil, err
-	}
-	if _, err = customCache.GetInformer(context.Background(), &corev1.ConfigMap{}); err != nil {
-		return nil, err
-	}
-	if _, err = customCache.GetInformer(context.Background(), &certmanagerv1.Issuer{}); err != nil {
-		return nil, err
-	}
-	if _, err = customCache.GetInformer(context.Background(), &certmanagerv1.ClusterIssuer{}); err != nil {
-		return nil, err
-	}
-
-	err = mgr.Add(customCache)
-	if err != nil {
-		return nil, err
-	}
-
-	customClient, err := client.New(mgr.GetConfig(), client.Options{
-		HTTPClient: mgr.GetHTTPClient(),
-		Scheme:     mgr.GetScheme(),
-		Mapper:     mgr.GetRESTMapper(),
-		Cache: &client.CacheOptions{
-			Reader: customCache,
-		},
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	return customClient, nil
+	return &Reconciler{
+		ctrlClient:      c,
+		ctx:             context.Background(),
+		eventRecorder:   mgr.GetEventRecorderFor(ControllerName),
+		log:             ctrl.Log.WithName(ControllerName),
+		scheme:          mgr.GetScheme(),
+		admissionPolicy: admissionPolicy,
+		apiReader:       mgr.GetAPIReader(),
+	}, nil
 }
 
 // SetupWithManager sets up the controller with the Manager.
@@ -234,7 +202,7 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	controllerWatchResourcePredicates := builder.WithPredicates(predicate.ResourceVersionChangedPredicate{}, controllerWatchResources)
 	controllerManagedResourcePredicates := builder.WithPredicates(controllerManagedResources)
 
-	return ctrl.NewControllerManagedBy(mgr).
+	controllerBuilder := ctrl.NewControllerManagedBy(mgr).
 		For(&v1alpha1.IstioCSR{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		Named(ControllerName).
 		Watches(&certmanagerv1.Certificate{}, handler.EnqueueRequestsFromMapFunc(mapFunc), withIgnoreStatusUpdatePredicates).
@@ -245,8 +213,45 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&rbacv1.RoleBinding{}, handler.EnqueueRequestsFromMapFunc(mapFunc), controllerManagedResourcePredicates).
 		Watches(&corev1.Service{}, handler.EnqueueRequestsFromMapFunc(mapFunc), controllerManagedResourcePredicates).
 		Watches(&corev1.ServiceAccount{}, handler.EnqueueRequestsFromMapFunc(mapFunc), controllerManagedResourcePredicates).
-		WatchesMetadata(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(mapFunc), controllerWatchResourcePredicates).
-		Complete(r)
+		WatchesMetadata(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(mapFunc), controllerWatchResourcePredicates)
+
+	// Namespaces are not labeled by the controller; the default cache informer is used and
+	// the predicate keeps only events that can change the istioDataPlaneNamespaceSelector matches.
+	// Skip the watch when namespace-scoped ConfigMap RBAC is disabled: grants are not reconciled
+	// from namespace label changes in that mode.
+	if !r.admissionPolicy.NamespacedRBACDisabled {
+		controllerBuilder = controllerBuilder.Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.mapNamespaceToIstioCSR), builder.WithPredicates(namespaceSelectorWatchPredicate()))
+	}
+
+	// VAP watches restore the ConfigMap create policy after drift. Skip them when that policy
+	// is disabled so deletes do not re-enqueue forever. Cache entries for these types stay
+	// keyed on APIAvailable only so cleanup can still use the labeled informer.
+	if r.admissionPolicy.APIAvailable && !r.admissionPolicy.ConfigMapCreatePolicyDisabled {
+		controllerBuilder = controllerBuilder.
+			Watches(&admissionregistrationv1.ValidatingAdmissionPolicy{}, handler.EnqueueRequestsFromMapFunc(mapFunc), controllerManagedResourcePredicates).
+			Watches(&admissionregistrationv1.ValidatingAdmissionPolicyBinding{}, handler.EnqueueRequestsFromMapFunc(mapFunc), controllerManagedResourcePredicates)
+	}
+
+	return controllerBuilder.Complete(r)
+}
+
+// namespaceSelectorWatchPredicate passes namespace creation and namespace label changes, which
+// can change the set of namespaces selected by istioDataPlaneNamespaceSelector. Deletes and
+// other updates are ignored: deleting a namespace removes its namespaced RBAC, and the Role and
+// RoleBinding watches already enqueue the IstioCSR when that happens.
+func namespaceSelectorWatchPredicate() predicate.Funcs {
+	return predicate.Funcs{
+		CreateFunc: func(event.CreateEvent) bool {
+			return true
+		},
+		UpdateFunc: predicate.LabelChangedPredicate{}.Update,
+		DeleteFunc: func(event.DeleteEvent) bool {
+			return false
+		},
+		GenericFunc: func(event.GenericEvent) bool {
+			return false
+		},
+	}
 }
 
 // Reconcile function to compare the state specified by the IstioCSR object against the actual cluster state,
@@ -370,4 +375,25 @@ func (r *Reconciler) cleanUp(istiocsr *v1alpha1.IstioCSR) (bool, error) {
 	// any of OpenShift Service Mesh or Istiod deployments to avoid disruptions across cluster.
 	r.eventRecorder.Eventf(istiocsr, corev1.EventTypeWarning, "RemoveDeployment", "%s/%s istiocsr marked for deletion, remove reference in istiod deployment and remove all resources created for istiocsr deployment", istiocsr.GetNamespace(), istiocsr.GetName())
 	return false, nil
+}
+
+// mapNamespaceToIstioCSR enqueues every IstioCSR that sets istioDataPlaneNamespaceSelector, so
+// namespace-scoped ConfigMap RBAC follows namespace creation and label changes.
+func (r *Reconciler) mapNamespaceToIstioCSR(ctx context.Context, obj client.Object) []reconcile.Request {
+	istiocsrList := &v1alpha1.IstioCSRList{}
+	if err := r.List(ctx, istiocsrList); err != nil {
+		r.log.Error(err, "failed to list istiocsr resources for namespace event", "namespace", obj.GetName())
+		return nil
+	}
+	requests := make([]reconcile.Request, 0, len(istiocsrList.Items))
+	for i := range istiocsrList.Items {
+		item := &istiocsrList.Items[i]
+		if !namespaceSelectorConfigured(item) {
+			continue
+		}
+		requests = append(requests, reconcile.Request{
+			NamespacedName: types.NamespacedName{Namespace: item.GetNamespace(), Name: item.GetName()},
+		})
+	}
+	return requests
 }

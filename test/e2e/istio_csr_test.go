@@ -7,13 +7,16 @@ import (
 	"context"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/url"
 	"path/filepath"
+	"time"
 
+	testutils "github.com/openshift/cert-manager-operator/pkg/controller/istiocsr"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 
@@ -23,19 +26,34 @@ import (
 	. "github.com/onsi/gomega"
 )
 
-// backOffLimit is the max retries for the Job
-const backOffLimit int32 = 10
-
-// istioCSRProtoURL links to proto for istio-csr API spec
-const istioCSRProtoURL = "https://raw.githubusercontent.com/istio/api/v1.24.1/security/v1alpha1/ca.proto"
-
-type LogEntry struct {
-	CertChain []string `json:"certChain"`
-}
+// configMapAbsenceTimeout is how long selector specs wait to confirm istio-ca-root-cert
+// stays absent in non-matching namespaces. Shorter than lowTimeout to avoid client-go
+// rate-limiter flakes near the end of a long poll window.
+const configMapAbsenceTimeout = 45 * time.Second
 
 var _ = Describe("Istio-CSR", Ordered, Label("TechPreview", "Feature:IstioCSR"), func() {
 	ctx := context.TODO()
 	var clientset *kubernetes.Clientset
+
+	generateCSR := func(namespace string) string {
+		csrTemplate := &x509.CertificateRequest{
+			Subject: pkix.Name{
+				Organization:       []string{"My Organization"},
+				OrganizationalUnit: []string{"IT Department"},
+				Country:            []string{"US"},
+				Locality:           []string{"Los Angeles"},
+				Province:           []string{"California"},
+			},
+			URIs: []*url.URL{
+				{Scheme: "spiffe", Host: "cluster.local", Path: fmt.Sprintf("/ns/%s/sa/cert-manager-istio-csr", namespace)},
+			},
+			SignatureAlgorithm: x509.SHA256WithRSA,
+		}
+
+		csr, err := library.GenerateCSR(csrTemplate)
+		Expect(err).Should(BeNil())
+		return csr
+	}
 
 	BeforeAll(func() {
 		var err error
@@ -48,6 +66,9 @@ var _ = Describe("Istio-CSR", Ordered, Label("TechPreview", "Feature:IstioCSR"),
 			"OPERATOR_LOG_LEVEL":         "6",
 		})
 		Expect(err).NotTo(HaveOccurred())
+
+		By("removing leftover IstioCSR operands from earlier suites in the same job")
+		Expect(cleanupAllIstioCSROperands(ctx, loader)).NotTo(HaveOccurred())
 	})
 
 	var ns *corev1.Namespace
@@ -58,9 +79,31 @@ var _ = Describe("Istio-CSR", Ordered, Label("TechPreview", "Feature:IstioCSR"),
 		Expect(err).NotTo(HaveOccurred(), "Operator is expected to be available")
 
 		By("creating a test namespace")
-		namespace, err := loader.CreateTestingNS("istio-system", true)
+		// Use a generated name: the real istio-system namespace may already exist when OSSM smoke tests run.
+		namespace, err := loader.CreateTestingNS("istio-csr-e2e", false)
 		Expect(err).NotTo(HaveOccurred())
 		ns = namespace
+
+		By("creating cluster issuer")
+		loader.CreateFromFile(testassets.ReadFile, filepath.Join("testdata", "self_signed", "cluster_issuer.yaml"), ns.Name)
+		DeferCleanup(func() {
+			loader.DeleteFromFile(testassets.ReadFile, filepath.Join("testdata", "self_signed", "cluster_issuer.yaml"), ns.Name)
+		})
+
+		By("issuing TLS certificate")
+		loader.CreateFromFile(testassets.ReadFile, filepath.Join("testdata", "self_signed", "certificate.yaml"), ns.Name)
+		DeferCleanup(func() {
+			loader.DeleteFromFile(testassets.ReadFile, filepath.Join("testdata", "self_signed", "certificate.yaml"), ns.Name)
+		})
+
+		err = waitForCertificateReadiness(ctx, "my-selfsigned-ca", ns.Name)
+		Expect(err).NotTo(HaveOccurred())
+
+		By("creating istio-ca issuer")
+		loader.CreateFromFile(testassets.ReadFile, filepath.Join("testdata", "istio", "istio_ca_issuer.yaml"), ns.Name)
+		DeferCleanup(func() {
+			loader.DeleteFromFile(testassets.ReadFile, filepath.Join("testdata", "istio", "istio_ca_issuer.yaml"), ns.Name)
+		})
 
 		DeferCleanup(func() {
 			By("deleting cluster-scoped RBAC resources of the istio-csr agent")
@@ -77,24 +120,11 @@ var _ = Describe("Istio-CSR", Ordered, Label("TechPreview", "Feature:IstioCSR"),
 	})
 
 	Context("grpc call istio.v1.auth.IstioCertificateService/CreateCertificate to istio-csr agent", func() {
-		It("should return cert-chain as response", func() {
-			serviceAccountName := "cert-manager-istio-csr"
-			grpcAppName := "grpcurl-istio-csr"
-
-			By("creating cluster issuer")
-			loader.CreateFromFile(testassets.ReadFile, filepath.Join("testdata", "self_signed", "cluster_issuer.yaml"), ns.Name)
-			defer loader.DeleteFromFile(testassets.ReadFile, filepath.Join("testdata", "self_signed", "cluster_issuer.yaml"), ns.Name)
-
-			By("issuing TLS certificate")
-			loader.CreateFromFile(testassets.ReadFile, filepath.Join("testdata", "self_signed", "certificate.yaml"), ns.Name)
-			defer loader.DeleteFromFile(testassets.ReadFile, filepath.Join("testdata", "self_signed", "certificate.yaml"), ns.Name)
-
-			err := waitForCertificateReadiness(ctx, "my-selfsigned-ca", ns.Name)
-			Expect(err).NotTo(HaveOccurred())
-
-			By("fetching proto file from api")
-			protoContent, err := library.FetchFileFromURL(istioCSRProtoURL)
+		BeforeEach(func() {
+			By("reading proto file from testdata")
+			protoBytes, err := testassets.ReadFile("testdata/ca.proto")
 			Expect(err).Should(BeNil())
+			protoContent := string(protoBytes)
 			Expect(protoContent).NotTo(BeEmpty())
 
 			By("creating proto config map")
@@ -109,46 +139,31 @@ var _ = Describe("Istio-CSR", Ordered, Label("TechPreview", "Feature:IstioCSR"),
 			}
 			_, err = clientset.CoreV1().ConfigMaps(ns.Name).Create(ctx, configMap, metav1.CreateOptions{})
 			Expect(err).Should(BeNil())
-			defer clientset.CoreV1().ConfigMaps(ns.Name).Delete(ctx, configMap.Name, metav1.DeleteOptions{})
+			DeferCleanup(func() {
+				clientset.CoreV1().ConfigMaps(ns.Name).Delete(ctx, configMap.Name, metav1.DeleteOptions{})
+			})
+		})
 
-			By("creating istio-ca issuer")
-			loader.CreateFromFile(testassets.ReadFile, filepath.Join("testdata", "istio", "istio_ca_issuer.yaml"), ns.Name)
-			defer loader.DeleteFromFile(testassets.ReadFile, filepath.Join("testdata", "istio", "istio_ca_issuer.yaml"), ns.Name)
+		It("should return cert-chain as response", func() {
+			serviceAccountName := "cert-manager-istio-csr"
+			grpcAppName := "grpcurl-istio-csr"
 
 			By("creating istiocsr.operator.openshift.io resource")
-			loader.CreateFromFile(testassets.ReadFile, filepath.Join("testdata", "istio", "istio_csr.yaml"), ns.Name)
-			defer loader.DeleteFromFile(testassets.ReadFile, filepath.Join("testdata", "istio", "istio_csr.yaml"), ns.Name)
+			loader.CreateFromFile(AssetFunc(testassets.ReadFile).WithTemplateValues(
+				istioCSRConfigForNS(ns.Name, IstioCSRConfig{}),
+			), istioCSROperandManifest, ns.Name)
+			defer loader.DeleteFromFile(AssetFunc(testassets.ReadFile).WithTemplateValues(
+				istioCSRConfigForNS(ns.Name, IstioCSRConfig{}),
+			), istioCSROperandManifest, ns.Name)
 
-			By("poll till cert-manager-istio-csr deployment is available")
-			err = pollTillDeploymentAvailable(ctx, clientset, ns.Name, "cert-manager-istio-csr")
-			Expect(err).Should(BeNil())
-
-			By("poll till istiocsr object is available")
-			istioCSRStatus, err := pollTillIstioCSRAvailable(ctx, loader, ns.Name, "default")
-			Expect(err).Should(BeNil())
+			istioCSRStatus := expectIstioCSROperandReady(ctx, clientset, loader, ns.Name)
 
 			By("poll till the service account is available")
-			err = pollTillServiceAccountAvailable(ctx, clientset, ns.Name, serviceAccountName)
+			err := pollTillServiceAccountAvailable(ctx, clientset, ns.Name, serviceAccountName)
 			Expect(err).Should(BeNil())
 
 			By("generate csr request")
-
-			csrTemplate := &x509.CertificateRequest{
-				Subject: pkix.Name{
-					Organization:       []string{"My Organization"},
-					OrganizationalUnit: []string{"IT Department"},
-					Country:            []string{"US"},
-					Locality:           []string{"Los Angeles"},
-					Province:           []string{"California"},
-				},
-				URIs: []*url.URL{
-					{Scheme: "spiffe", Host: "cluster.local", Path: "/ns/istio-system/sa/cert-manager-istio-csr"},
-				},
-				SignatureAlgorithm: x509.SHA256WithRSA,
-			}
-
-			csr, err := library.GenerateCSR(csrTemplate)
-			Expect(err).Should(BeNil())
+			csr := generateCSR(ns.Name)
 
 			By("creating an grpcurl job")
 			loader.CreateFromFile(AssetFunc(testassets.ReadFile).WithTemplateValues(
@@ -157,8 +172,10 @@ var _ = Describe("Istio-CSR", Ordered, Label("TechPreview", "Feature:IstioCSR"),
 					IstioCSRStatus:            istioCSRStatus,
 				},
 			), filepath.Join("testdata", "istio", "grpcurl_job.yaml"), ns.Name)
-			policy := metav1.DeletePropagationBackground
-			defer clientset.BatchV1().Jobs(ns.Name).Delete(ctx, grpcAppName, metav1.DeleteOptions{PropagationPolicy: &policy})
+			DeferCleanup(func() {
+				policy := metav1.DeletePropagationBackground
+				clientset.BatchV1().Jobs(ns.Name).Delete(ctx, grpcAppName, metav1.DeleteOptions{PropagationPolicy: &policy})
+			})
 
 			By("waiting for the job to be completed")
 			err = pollTillJobCompleted(ctx, clientset, ns.Name, grpcAppName)
@@ -182,14 +199,12 @@ var _ = Describe("Istio-CSR", Ordered, Label("TechPreview", "Feature:IstioCSR"),
 			req := clientset.CoreV1().Pods(ns.Name).GetLogs(succeededPodName, &corev1.PodLogOptions{})
 			logs, err := req.Stream(context.TODO())
 			Expect(err).Should(BeNil())
-
 			defer logs.Close()
 
 			logData, err := io.ReadAll(logs)
 			Expect(err).Should(BeNil())
 
-			var entry LogEntry
-			err = json.Unmarshal(logData, &entry)
+			entry, err := parseGRPCurlLogEntry(logData)
 			Expect(err).Should(BeNil())
 			Expect(entry.CertChain).ShouldNot(BeEmpty())
 
@@ -198,7 +213,447 @@ var _ = Describe("Istio-CSR", Ordered, Label("TechPreview", "Feature:IstioCSR"),
 				err = library.ValidateCertificate(certPEM, "my-selfsigned-ca")
 				Expect(err).Should(BeNil())
 			}
-
 		})
 	})
+
+	Context("istioDataPlaneNamespaceSelector functionality [apigroup:operator.openshift.io]", func() {
+		var testNamespaces []*corev1.Namespace
+
+		disabledTestNamespace := func() *corev1.Namespace {
+			for _, testNs := range testNamespaces {
+				if testNs.Labels[testCAInjectionLabel] == "disabled" {
+					return testNs
+				}
+			}
+			return nil
+		}
+
+		BeforeEach(func() {
+			By("creating test namespaces with different labels")
+			namespacesToCreate := []*corev1.Namespace{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						GenerateName: "ca-injection-enabled-",
+						Labels: map[string]string{
+							testCAInjectionLabel: "enabled",
+						},
+					},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						GenerateName: "ca-injection-disabled-",
+						Labels: map[string]string{
+							testCAInjectionLabel: "disabled",
+						},
+					},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						GenerateName: "ca-injection-unlabeled-",
+						// no labels
+					},
+				},
+			}
+
+			for _, namespaceToCreate := range namespacesToCreate {
+				createdNs, err := clientset.CoreV1().Namespaces().Create(ctx, namespaceToCreate, metav1.CreateOptions{})
+				Expect(err).Should(BeNil(), "creating test namespace %s", namespaceToCreate.GenerateName)
+				testNamespaces = append(testNamespaces, createdNs)
+			}
+
+			DeferCleanup(func() {
+				for _, testNs := range testNamespaces {
+					err := clientset.CoreV1().Namespaces().Delete(ctx, testNs.Name, metav1.DeleteOptions{})
+					Expect(err).Should(BeNil(), "deleting test namespace %s", testNs.Name)
+				}
+				testNamespaces = []*corev1.Namespace{}
+			})
+		})
+
+		It("should only create istio-ca-root-cert ConfigMap in namespaces matching the selector", func() {
+			By("creating istiocsr.operator.openshift.io resource with istioDataPlaneNamespaceSelector")
+			loader.CreateFromFile(AssetFunc(testassets.ReadFile).WithTemplateValues(
+				istioCSRConfigForNS(ns.Name, IstioCSRConfig{
+					IstioDataPlaneNamespaceSelector: testCAInjectionLabel + "=enabled",
+				}),
+			), istioCSROperandManifest, ns.Name)
+			defer loader.DeleteFromFile(AssetFunc(testassets.ReadFile).WithTemplateValues(
+				istioCSRConfigForNS(ns.Name, IstioCSRConfig{
+					IstioDataPlaneNamespaceSelector: testCAInjectionLabel + "=enabled",
+				}),
+			), istioCSROperandManifest, ns.Name)
+
+			By("waiting for IstioCSR to be ready and deployment to be created")
+			istioCSRStatus := expectIstioCSROperandReady(ctx, clientset, loader, ns.Name)
+			log.Printf("IstioCSR status: %+v", istioCSRStatus)
+
+			By("verifying namespace-scoped ConfigMap RBAC exists only in matching namespaces")
+			for _, testNs := range testNamespaces {
+				if testNs.Labels[testCAInjectionLabel] == "enabled" {
+					Eventually(func() (bool, error) {
+						return configMapRBACExists(ctx, clientset, testNs.Name)
+					}, lowTimeout, fastPollInterval).Should(BeTrue(), "Role and RoleBinding should exist in selected namespace %s", testNs.Name)
+					continue
+				}
+				Eventually(func() (bool, error) {
+					return configMapRBACAbsent(ctx, clientset, testNs.Name)
+				}, lowTimeout, fastPollInterval).Should(BeTrue(), "Role and RoleBinding should both be absent in namespace %s", testNs.Name)
+			}
+
+			By("verifying the ClusterRole keeps cluster-wide ConfigMap list/watch but not create")
+			Expect(clusterRoleGrantsConfigMapVerb(ctx, clientset, istioCSRStatus.ClusterRole, "create")).To(BeFalse(),
+				"ClusterRole %s should not grant cluster-wide ConfigMap create while the selector is set", istioCSRStatus.ClusterRole)
+			Expect(clusterRoleGrantsConfigMapVerb(ctx, clientset, istioCSRStatus.ClusterRole, "watch")).To(BeTrue(),
+				"ClusterRole %s should keep cluster-wide ConfigMap watch", istioCSRStatus.ClusterRole)
+
+			By("verifying ConfigMap creation based on namespace selector")
+			var matchingNs *corev1.Namespace
+			for _, testNs := range testNamespaces {
+				labelValue, hasLabel := testNs.Labels[testCAInjectionLabel]
+
+				if hasLabel && labelValue == "enabled" {
+					matchingNs = testNs
+					err := pollTillConfigMapAvailable(ctx, clientset, testNs.Name, "istio-ca-root-cert")
+					Expect(err).Should(BeNil(), "ConfigMap should exist in namespace %s (enabled)", testNs.Name)
+				} else {
+					var reason string
+					if !hasLabel {
+						reason = "unlabeled"
+					} else {
+						reason = fmt.Sprintf("with %s label", labelValue)
+					}
+
+					err := pollTillConfigMapRemains(ctx, clientset, testNs.Name, "istio-ca-root-cert", configMapAbsenceTimeout)
+					Expect(err).Should(BeNil(), "ConfigMap should NOT exist in namespace %s (%s)", testNs.Name, reason)
+				}
+			}
+			Expect(matchingNs).NotTo(BeNil(), "Should have found at least one namespace with enabled label")
+
+			By("verifying the ConfigMap contains the correct CA certificate data")
+			cm, err := clientset.CoreV1().ConfigMaps(matchingNs.Name).Get(ctx, "istio-ca-root-cert", metav1.GetOptions{})
+			Expect(err).Should(BeNil(), "getting istio-ca-root-cert ConfigMap in namespace %s", matchingNs.Name)
+			Expect(cm.Data).Should(HaveKey("root-cert.pem"), "istio-ca-root-cert ConfigMap in namespace %s", matchingNs.Name)
+			Expect(cm.Data["root-cert.pem"]).ShouldNot(BeEmpty(), "root-cert.pem in namespace %s", matchingNs.Name)
+
+			By("verifying ConfigMap exists in exactly 1 namespace (the one with matching label)")
+			configMapCount := 0
+			for _, testNs := range testNamespaces {
+				_, err := clientset.CoreV1().ConfigMaps(testNs.Name).Get(ctx, "istio-ca-root-cert", metav1.GetOptions{})
+				if err == nil {
+					configMapCount++
+				}
+			}
+			Expect(configMapCount).Should(Equal(1), "ConfigMap should exist in exactly 1 namespace (the one with enabled label)")
+		})
+
+		It("should create istio-ca-root-cert ConfigMap in all namespaces when istioDataPlaneNamespaceSelector is not set", func() {
+			By("creating istiocsr.operator.openshift.io resource without istioDataPlaneNamespaceSelector")
+			loader.CreateFromFile(AssetFunc(testassets.ReadFile).WithTemplateValues(
+				istioCSRConfigForNS(ns.Name, IstioCSRConfig{}),
+			), istioCSROperandManifest, ns.Name)
+			defer loader.DeleteFromFile(AssetFunc(testassets.ReadFile).WithTemplateValues(
+				istioCSRConfigForNS(ns.Name, IstioCSRConfig{}),
+			), istioCSROperandManifest, ns.Name)
+
+			By("waiting for IstioCSR to be ready and deployment to be created")
+			istioCSRStatus := expectIstioCSROperandReady(ctx, clientset, loader, ns.Name)
+			log.Printf("IstioCSR status: %+v", istioCSRStatus)
+
+			By("verifying the existing ClusterRole path grants ConfigMap create without namespace-scoped grants")
+			Expect(clusterRoleGrantsConfigMapVerb(ctx, clientset, istioCSRStatus.ClusterRole, "create")).To(BeTrue(),
+				"ClusterRole %s should grant ConfigMap create when no selector is set", istioCSRStatus.ClusterRole)
+			for _, testNs := range testNamespaces {
+				Expect(configMapRBACAbsent(ctx, clientset, testNs.Name)).To(BeTrue(), "Role and RoleBinding should both be absent in namespace %s", testNs.Name)
+			}
+
+			By("waiting for istio-ca-root-cert ConfigMap to be created in all test namespaces")
+			for _, testNs := range testNamespaces {
+				err := pollTillConfigMapAvailable(ctx, clientset, testNs.Name, "istio-ca-root-cert")
+				Expect(err).Should(BeNil(), "ConfigMap should be created in namespace %s", testNs.Name)
+
+				By(fmt.Sprintf("verifying ConfigMap content in namespace %s", testNs.Name))
+				cm, err := clientset.CoreV1().ConfigMaps(testNs.Name).Get(ctx, "istio-ca-root-cert", metav1.GetOptions{})
+				Expect(err).Should(BeNil(), "getting istio-ca-root-cert ConfigMap in namespace %s", testNs.Name)
+				Expect(cm.Data).Should(HaveKey("root-cert.pem"), "istio-ca-root-cert ConfigMap in namespace %s", testNs.Name)
+				Expect(cm.Data["root-cert.pem"]).ShouldNot(BeEmpty(), "root-cert.pem in namespace %s", testNs.Name)
+			}
+
+			By("verifying ConfigMap exists in all 3 test namespaces when no selector is used")
+			configMapCount := 0
+			for _, testNs := range testNamespaces {
+				_, err := clientset.CoreV1().ConfigMaps(testNs.Name).Get(ctx, "istio-ca-root-cert", metav1.GetOptions{})
+				if err == nil {
+					configMapCount++
+				}
+			}
+			Expect(configMapCount).Should(Equal(3), "ConfigMap should exist in all 3 test namespaces when no selector is configured")
+		})
+
+		It("should create namespace-scoped ConfigMap RBAC when a namespace gains the selector label", func() {
+			selectorConfig := istioCSRConfigForNS(ns.Name, IstioCSRConfig{
+				IstioDataPlaneNamespaceSelector: testCAInjectionLabel + "=enabled",
+			})
+			By("creating istiocsr.operator.openshift.io resource with istioDataPlaneNamespaceSelector")
+			loader.CreateFromFile(AssetFunc(testassets.ReadFile).WithTemplateValues(selectorConfig), istioCSROperandManifest, ns.Name)
+			defer loader.DeleteFromFile(AssetFunc(testassets.ReadFile).WithTemplateValues(selectorConfig), istioCSROperandManifest, ns.Name)
+			expectIstioCSROperandReady(ctx, clientset, loader, ns.Name)
+
+			relabeled := disabledTestNamespace()
+			Expect(relabeled).NotTo(BeNil(), "expected a test namespace with the disabled selector label")
+			DeferCleanup(func() {
+				Expect(setNamespaceLabel(ctx, clientset, relabeled.Name, testCAInjectionLabel, "disabled")).To(Succeed(),
+					"restoring label on namespace %s", relabeled.Name)
+			})
+
+			By("labeling a non-matching namespace so the selector matches it")
+			Expect(setNamespaceLabel(ctx, clientset, relabeled.Name, testCAInjectionLabel, "enabled")).To(Succeed(), "labeling namespace %s", relabeled.Name)
+			Eventually(func() (bool, error) {
+				return configMapRBACExists(ctx, clientset, relabeled.Name)
+			}, lowTimeout, fastPollInterval).Should(BeTrue(), "Role and RoleBinding should be created in newly selected namespace %s", relabeled.Name)
+			Expect(pollTillConfigMapAvailable(ctx, clientset, relabeled.Name, "istio-ca-root-cert")).To(Succeed(),
+				"istio-ca-root-cert should appear in newly selected namespace %s", relabeled.Name)
+		})
+
+		It("should remove namespace-scoped ConfigMap RBAC when a namespace loses the selector label", func() {
+			selectorConfig := istioCSRConfigForNS(ns.Name, IstioCSRConfig{
+				IstioDataPlaneNamespaceSelector: testCAInjectionLabel + "=enabled",
+			})
+			By("creating istiocsr.operator.openshift.io resource with istioDataPlaneNamespaceSelector")
+			loader.CreateFromFile(AssetFunc(testassets.ReadFile).WithTemplateValues(selectorConfig), istioCSROperandManifest, ns.Name)
+			defer loader.DeleteFromFile(AssetFunc(testassets.ReadFile).WithTemplateValues(selectorConfig), istioCSROperandManifest, ns.Name)
+			expectIstioCSROperandReady(ctx, clientset, loader, ns.Name)
+
+			relabeled := disabledTestNamespace()
+			Expect(relabeled).NotTo(BeNil(), "expected a test namespace with the disabled selector label")
+			DeferCleanup(func() {
+				Expect(setNamespaceLabel(ctx, clientset, relabeled.Name, testCAInjectionLabel, "disabled")).To(Succeed(),
+					"restoring label on namespace %s", relabeled.Name)
+			})
+
+			By("labeling the namespace so grants and the ConfigMap exist first")
+			Expect(setNamespaceLabel(ctx, clientset, relabeled.Name, testCAInjectionLabel, "enabled")).To(Succeed(), "labeling namespace %s", relabeled.Name)
+			Eventually(func() (bool, error) {
+				return configMapRBACExists(ctx, clientset, relabeled.Name)
+			}, lowTimeout, fastPollInterval).Should(BeTrue(), "Role and RoleBinding should exist in namespace %s before label removal", relabeled.Name)
+			Expect(pollTillConfigMapAvailable(ctx, clientset, relabeled.Name, "istio-ca-root-cert")).To(Succeed(),
+				"istio-ca-root-cert should exist in namespace %s before label removal", relabeled.Name)
+
+			By("removing the label so the namespace is no longer selected")
+			Expect(setNamespaceLabel(ctx, clientset, relabeled.Name, testCAInjectionLabel, "")).To(Succeed(), "unlabeling namespace %s", relabeled.Name)
+			Eventually(func() (bool, error) {
+				return configMapRBACAbsent(ctx, clientset, relabeled.Name)
+			}, lowTimeout, fastPollInterval).Should(BeTrue(), "Role and RoleBinding should both be removed from deselected namespace %s", relabeled.Name)
+			_, err := clientset.CoreV1().ConfigMaps(relabeled.Name).Get(ctx, "istio-ca-root-cert", metav1.GetOptions{})
+			Expect(err).NotTo(HaveOccurred(), "istio-ca-root-cert should be retained in namespace %s after label removal", relabeled.Name)
+		})
+
+		It("should restore cluster-wide ConfigMap create when istioDataPlaneNamespaceSelector is removed", func() {
+			selectorConfig := istioCSRConfigForNS(ns.Name, IstioCSRConfig{
+				IstioDataPlaneNamespaceSelector: testCAInjectionLabel + "=enabled",
+			})
+			By("creating istiocsr.operator.openshift.io resource with istioDataPlaneNamespaceSelector")
+			loader.CreateFromFile(AssetFunc(testassets.ReadFile).WithTemplateValues(selectorConfig), istioCSROperandManifest, ns.Name)
+			defer loader.DeleteFromFile(AssetFunc(testassets.ReadFile).WithTemplateValues(selectorConfig), istioCSROperandManifest, ns.Name)
+			istioCSRStatus := expectIstioCSROperandReady(ctx, clientset, loader, ns.Name)
+
+			By("removing istioDataPlaneNamespaceSelector from the IstioCSR")
+			Eventually(func() error {
+				istioCSR, err := certmanageroperatorclient.OperatorV1alpha1().IstioCSRs(ns.Name).Get(ctx, "default", metav1.GetOptions{})
+				if err != nil {
+					return err
+				}
+				istioCSR.Spec.IstioCSRConfig.IstioDataPlaneNamespaceSelector = ""
+				_, err = certmanageroperatorclient.OperatorV1alpha1().IstioCSRs(ns.Name).Update(ctx, istioCSR, metav1.UpdateOptions{})
+				return err
+			}, lowTimeout, fastPollInterval).Should(Succeed(), "clearing istioDataPlaneNamespaceSelector on IstioCSR %s/default", ns.Name)
+
+			By("verifying the ClusterRole grants ConfigMap create again and namespace-scoped grants are removed")
+			Eventually(func() (bool, error) {
+				return clusterRoleGrantsConfigMapVerb(ctx, clientset, istioCSRStatus.ClusterRole, "create")
+			}, lowTimeout, fastPollInterval).Should(BeTrue(), "ClusterRole %s should grant ConfigMap create again", istioCSRStatus.ClusterRole)
+			for _, testNs := range testNamespaces {
+				Eventually(func() (bool, error) {
+					return configMapRBACAbsent(ctx, clientset, testNs.Name)
+				}, lowTimeout, fastPollInterval).Should(BeTrue(), "Role and RoleBinding should both be removed from namespace %s", testNs.Name)
+				Expect(pollTillConfigMapAvailable(ctx, clientset, testNs.Name, "istio-ca-root-cert")).To(Succeed(),
+					"istio-ca-root-cert should exist in namespace %s after selector removal", testNs.Name)
+			}
+		})
+
+		It("should grant no namespace-scoped ConfigMap access when the selector matches no namespace", func() {
+			noMatchConfig := istioCSRConfigForNS(ns.Name, IstioCSRConfig{
+				IstioDataPlaneNamespaceSelector: testCAInjectionLabel + "=e2e-no-match",
+			})
+			By("creating istiocsr.operator.openshift.io resource with a selector that matches no namespace")
+			loader.CreateFromFile(AssetFunc(testassets.ReadFile).WithTemplateValues(noMatchConfig), istioCSROperandManifest, ns.Name)
+			defer loader.DeleteFromFile(AssetFunc(testassets.ReadFile).WithTemplateValues(noMatchConfig), istioCSROperandManifest, ns.Name)
+			istioCSRStatus := expectIstioCSROperandReady(ctx, clientset, loader, ns.Name)
+
+			Expect(clusterRoleGrantsConfigMapVerb(ctx, clientset, istioCSRStatus.ClusterRole, "create")).To(BeFalse(),
+				"ClusterRole %s should not grant cluster-wide ConfigMap create while the selector is set", istioCSRStatus.ClusterRole)
+			for _, testNs := range testNamespaces {
+				Expect(configMapRBACAbsent(ctx, clientset, testNs.Name)).To(BeTrue(), "Role and RoleBinding should both be absent in namespace %s", testNs.Name)
+				Expect(pollTillConfigMapRemains(ctx, clientset, testNs.Name, "istio-ca-root-cert", configMapAbsenceTimeout)).To(Succeed(),
+					"istio-ca-root-cert should remain absent in namespace %s", testNs.Name)
+			}
+		})
+	})
+
+	Context("admission policies [apigroup:operator.openshift.io]", func() {
+		BeforeEach(func() {
+			skipUnlessAdmissionPolicyAPIServed(clientset)
+			Eventually(func() (bool, error) {
+				return istioCSRWritePolicyInstalled(ctx, clientset)
+			}, lowTimeout, fastPollInterval).Should(BeTrue(), "IstioCSR write policy and binding should be installed")
+		})
+
+		It("should deny IstioCSR create for a namespace-scoped user", func() {
+			By("granting a synthetic user IstioCSR access in the test namespace only")
+			Expect(grantNamespacedIstioCSRAccess(ctx, clientset, ns.Name, istioCSRNonAdminUser)).To(Succeed(),
+				"granting namespaced IstioCSR access to %s", istioCSRNonAdminUser)
+
+			By("verifying a dry-run create by the namespace-scoped user is denied by the policy")
+			Eventually(func() error {
+				return expectDeniedByPolicy(dryRunCreateIstioCSRAs(ctx, ns.Name, istioCSRNonAdminUser), testutils.IstioCSRWritePolicyName)
+			}, lowTimeout, fastPollInterval).Should(Succeed(), "dry-run IstioCSR create by namespace-scoped user %s should be denied", istioCSRNonAdminUser)
+		})
+
+		It("should allow IstioCSR create for a cluster administrator", func() {
+			By("verifying a dry-run create by the cluster administrator is allowed")
+			obj, err := istioCSRObjectForNS(ns.Name, IstioCSRConfig{})
+			Expect(err).NotTo(HaveOccurred(), "rendering IstioCSR manifest for namespace %s", ns.Name)
+			_, err = certmanageroperatorclient.OperatorV1alpha1().IstioCSRs(ns.Name).Create(ctx, obj, metav1.CreateOptions{DryRun: []string{metav1.DryRunAll}})
+			Expect(err).NotTo(HaveOccurred(), "dry-run create of IstioCSR by cluster administrator")
+		})
+	})
+
+	Context("istio-csr ConfigMap create policy [apigroup:operator.openshift.io]", Ordered, func() {
+		var operandUser string
+
+		BeforeAll(func() {
+			skipUnlessAdmissionPolicyAPIServed(clientset)
+			By("creating istiocsr.operator.openshift.io resource")
+			loader.CreateFromFile(AssetFunc(testassets.ReadFile).WithTemplateValues(istioCSRConfigForNS(ns.Name, IstioCSRConfig{})), istioCSROperandManifest, ns.Name)
+			istioCSRStatus := expectIstioCSROperandReady(ctx, clientset, loader, ns.Name)
+			operandUser = serviceAccountUsername(ns.Name, istioCSRStatus.ServiceAccount)
+		})
+
+		AfterAll(func() {
+			loader.DeleteFromFile(AssetFunc(testassets.ReadFile).WithTemplateValues(istioCSRConfigForNS(ns.Name, IstioCSRConfig{})), istioCSROperandManifest, ns.Name)
+		})
+
+		It("should deny ConfigMap create of a non-root-cert name by the operand service account", func() {
+			By("verifying the ConfigMap create policy targets the operand service account of this IstioCSR")
+			Eventually(func() (string, error) {
+				policy, err := clientset.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(ctx, testutils.ConfigMapCreatePolicyName, metav1.GetOptions{})
+				if err != nil {
+					return "", err
+				}
+				if len(policy.Spec.MatchConditions) == 0 {
+					return "", nil
+				}
+				return policy.Spec.MatchConditions[0].Expression, nil
+			}, lowTimeout, fastPollInterval).Should(ContainSubstring(operandUser),
+				"ConfigMap create policy should match operand service account %s", operandUser)
+
+			By("verifying a dry-run create of another ConfigMap name by the operand service account is denied")
+			Eventually(func() error {
+				return expectDeniedByPolicy(
+					dryRunCreateConfigMapAs(ctx, ns.Name, "e2e-not-the-root-cert", operandUser, serviceAccountGroups(ns.Name)...),
+					testutils.ConfigMapCreatePolicyName)
+			}, lowTimeout, fastPollInterval).Should(Succeed(),
+				"dry-run create of e2e-not-the-root-cert by %s should be denied", operandUser)
+		})
+
+		It("should admit ConfigMap create of istio-ca-root-cert by the operand service account", func() {
+			err := dryRunCreateConfigMapAs(ctx, ns.Name, "istio-ca-root-cert", operandUser, serviceAccountGroups(ns.Name)...)
+			// The operand may already have created it; AlreadyExists is returned after admission.
+			Expect(err == nil || apierrors.IsAlreadyExists(err)).To(BeTrue(),
+				"dry-run create of istio-ca-root-cert by the operand service account should be admitted, got: %v", err)
+		})
+	})
+
+	Context("IstioCSR admission policy opt-out [apigroup:operator.openshift.io]", Ordered, func() {
+		const envName = testutils.DisableIstioCSRWritePolicyEnvVarName
+		var originalEnv string
+		var configMapPolicyPresent bool
+
+		BeforeAll(func() {
+			skipUnlessAdmissionPolicyAPIServed(clientset)
+			installed, err := certManagerOperatorSubscriptionInstalled(ctx, loader)
+			Expect(err).NotTo(HaveOccurred(), "checking whether the operator Subscription is installed")
+			if !installed {
+				Skip("operator is not installed through an OLM Subscription")
+			}
+			olmManaged, err := operatorDeploymentManagedByOLM(ctx)
+			Expect(err).NotTo(HaveOccurred(), "checking whether the operator Deployment is managed by OLM")
+			if !olmManaged {
+				Skip("operator Deployment has 0 replicas (local-run); Subscription env changes cannot roll out")
+			}
+
+			Eventually(func() (bool, error) {
+				return istioCSRWritePolicyInstalled(ctx, clientset)
+			}, lowTimeout, fastPollInterval).Should(BeTrue(), "IstioCSR write policy and binding should be installed before opt-out")
+
+			present, err := configMapCreatePolicyInstalled(ctx, clientset)
+			Expect(err).NotTo(HaveOccurred(), "checking ConfigMap create policy and binding before opt-out")
+			configMapPolicyPresent = present
+
+			originalEnv, err = getSubscriptionEnvVar(ctx, loader, envName)
+			Expect(err).NotTo(HaveOccurred(), "reading %s from the Subscription", envName)
+
+			By("disabling the IstioCSR write policy on the Subscription")
+			Expect(patchSubscriptionWithEnvVars(ctx, loader, map[string]string{envName: "true"})).To(Succeed(),
+				"setting %s=true on the Subscription", envName)
+			Expect(waitForDeploymentEnvVarAndRollout(ctx, operatorNamespace, operatorDeploymentName, envName, "true", highTimeout)).To(Succeed(),
+				"waiting for operator deployment to pick up %s=true", envName)
+			Expect(VerifyHealthyOperatorConditions(certmanageroperatorclient.OperatorV1alpha1())).To(Succeed(),
+				"operator conditions should stay healthy after write-policy opt-out")
+		})
+
+		AfterAll(func() {
+			By("restoring the original opt-out value on the Subscription")
+			Expect(patchSubscriptionWithEnvVars(ctx, loader, map[string]string{envName: originalEnv})).To(Succeed(),
+				"restoring %s on the Subscription", envName)
+			if originalEnv == "" {
+				Expect(waitForDeploymentEnvVarRemovedAndRollout(ctx, operatorNamespace, operatorDeploymentName, envName, highTimeout)).To(Succeed(),
+					"waiting for %s to be removed from the operator deployment", envName)
+			} else {
+				Expect(waitForDeploymentEnvVarAndRollout(ctx, operatorNamespace, operatorDeploymentName, envName, originalEnv, highTimeout)).To(Succeed(),
+					"waiting for operator deployment to restore %s=%s", envName, originalEnv)
+			}
+			Expect(VerifyHealthyOperatorConditions(certmanageroperatorclient.OperatorV1alpha1())).To(Succeed(),
+				"operator conditions should stay healthy after restoring write-policy opt-out")
+		})
+
+		It("should remove the IstioCSR write policy and binding while disabled", func() {
+			Eventually(func() (bool, error) {
+				return istioCSRWritePolicyAbsent(ctx, clientset)
+			}, lowTimeout, fastPollInterval).Should(BeTrue(), "IstioCSR write policy and binding should both be removed while disabled")
+		})
+
+		It("should leave the ConfigMap create policy and binding in place while the write policy is disabled", func() {
+			if !configMapPolicyPresent {
+				Skip("ConfigMap create policy was not present before the write-policy opt-out")
+			}
+			Eventually(func() (bool, error) {
+				return configMapCreatePolicyInstalled(ctx, clientset)
+			}, lowTimeout, fastPollInterval).Should(BeTrue(),
+				"ConfigMap create policy and binding should remain while the IstioCSR write policy is disabled")
+		})
+
+		It("should restore the IstioCSR write policy when the opt-out is cleared", func() {
+			By("enabling the IstioCSR write policy again")
+			Expect(patchSubscriptionWithEnvVars(ctx, loader, map[string]string{envName: ""})).To(Succeed(),
+				"clearing %s on the Subscription", envName)
+			Expect(waitForDeploymentEnvVarRemovedAndRollout(ctx, operatorNamespace, operatorDeploymentName, envName, highTimeout)).To(Succeed(),
+				"waiting for %s to be removed from the operator deployment", envName)
+			Expect(VerifyHealthyOperatorConditions(certmanageroperatorclient.OperatorV1alpha1())).To(Succeed(),
+				"operator conditions should stay healthy after clearing write-policy opt-out")
+			Eventually(func() (bool, error) {
+				return istioCSRWritePolicyInstalled(ctx, clientset)
+			}, lowTimeout, fastPollInterval).Should(BeTrue(), "IstioCSR write policy and binding should be restored after opt-out is cleared")
+		})
+	})
+
 })
