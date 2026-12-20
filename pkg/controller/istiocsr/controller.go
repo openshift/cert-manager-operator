@@ -16,6 +16,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/selection"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/record"
 
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -64,10 +65,66 @@ type Reconciler struct {
 // +kubebuilder:rbac:groups=admissionregistration.k8s.io,resources=validatingadmissionpolicies;validatingadmissionpolicybindings,verbs=create;list;watch
 // +kubebuilder:rbac:groups=admissionregistration.k8s.io,resources=validatingadmissionpolicies;validatingadmissionpolicybindings,resourceNames=cert-manager-istiocsr-cluster-admin-writes;cert-manager-istio-csr-configmap-create,verbs=get;update;delete
 
+// NewCacheBuilder returns a manager NewCache func configured with label selectors for
+// managed resources. Watches and reconciler reads then share the same cache, avoiding the
+// CM-735 dual-cache race where a create was enqueued from the manager cache but Get used a
+// separate custom cache that had not synced yet.
+//
+// admissionAPIAvailable must match discovery at manager construction time: VAP types are only
+// registered when the API is served (e.g. absent on OCP 4.16).
+func NewCacheBuilder(admissionAPIAvailable bool) func(*rest.Config, cache.Options) (cache.Cache, error) {
+	return func(config *rest.Config, opts cache.Options) (cache.Cache, error) {
+		managedResourceLabelReq, err := labels.NewRequirement(requestEnqueueLabelKey, selection.Equals, []string{requestEnqueueLabelValue})
+		if err != nil {
+			return nil, fmt.Errorf("invalid cache label requirement for %q: %w", requestEnqueueLabelKey, err)
+		}
+		managedResourceLabelReqSelector := labels.NewSelector().Add(*managedResourceLabelReq)
+
+		opts.ByObject = map[client.Object]cache.ByObject{
+			// Explicitly include IstioCSR so the manager cache watches and syncs all IstioCSR objects.
+			&v1alpha1.IstioCSR{}: {},
+			&certmanagerv1.Certificate{}: {
+				Label: managedResourceLabelReqSelector,
+			},
+			&appsv1.Deployment{}: {
+				Label: managedResourceLabelReqSelector,
+			},
+			&rbacv1.ClusterRole{}: {
+				Label: managedResourceLabelReqSelector,
+			},
+			&rbacv1.ClusterRoleBinding{}: {
+				Label: managedResourceLabelReqSelector,
+			},
+			&rbacv1.Role{}: {
+				Label: managedResourceLabelReqSelector,
+			},
+			&rbacv1.RoleBinding{}: {
+				Label: managedResourceLabelReqSelector,
+			},
+			&corev1.Service{}: {
+				Label: managedResourceLabelReqSelector,
+			},
+			&corev1.ServiceAccount{}: {
+				Label: managedResourceLabelReqSelector,
+			},
+		}
+		if admissionAPIAvailable {
+			opts.ByObject[&admissionregistrationv1.ValidatingAdmissionPolicy{}] = cache.ByObject{
+				Label: managedResourceLabelReqSelector,
+			}
+			opts.ByObject[&admissionregistrationv1.ValidatingAdmissionPolicyBinding{}] = cache.ByObject{
+				Label: managedResourceLabelReqSelector,
+			}
+		}
+
+		return cache.New(config, opts)
+	}
+}
+
 // New returns a new Reconciler instance.
 // admissionPolicy is resolved once at operator startup from discovery and the operator environment.
 func New(mgr ctrl.Manager, admissionPolicy AdmissionPolicyConfig) (*Reconciler, error) {
-	c, err := NewClient(mgr, admissionPolicy.APIAvailable)
+	c, err := NewClient(mgr)
 	if err != nil {
 		return nil, err
 	}
@@ -80,129 +137,6 @@ func New(mgr ctrl.Manager, admissionPolicy AdmissionPolicyConfig) (*Reconciler, 
 		admissionPolicy: admissionPolicy,
 		apiReader:       mgr.GetAPIReader(),
 	}, nil
-}
-
-func BuildCustomClient(mgr ctrl.Manager, admissionAPIAvailable bool) (client.Client, error) {
-	managedResourceLabelReq, _ := labels.NewRequirement(requestEnqueueLabelKey, selection.Equals, []string{requestEnqueueLabelValue})
-	managedResourceLabelReqSelector := labels.NewSelector().Add(*managedResourceLabelReq)
-
-	byObject := map[client.Object]cache.ByObject{
-		&certmanagerv1.Certificate{}: {
-			Label: managedResourceLabelReqSelector,
-		},
-		&appsv1.Deployment{}: {
-			Label: managedResourceLabelReqSelector,
-		},
-		&rbacv1.ClusterRole{}: {
-			Label: managedResourceLabelReqSelector,
-		},
-		&rbacv1.ClusterRoleBinding{}: {
-			Label: managedResourceLabelReqSelector,
-		},
-		&rbacv1.Role{}: {
-			Label: managedResourceLabelReqSelector,
-		},
-		&rbacv1.RoleBinding{}: {
-			Label: managedResourceLabelReqSelector,
-		},
-		&corev1.Service{}: {
-			Label: managedResourceLabelReqSelector,
-		},
-		&corev1.ServiceAccount{}: {
-			Label: managedResourceLabelReqSelector,
-		},
-	}
-	if admissionAPIAvailable {
-		byObject[&admissionregistrationv1.ValidatingAdmissionPolicy{}] = cache.ByObject{
-			Label: managedResourceLabelReqSelector,
-		}
-		byObject[&admissionregistrationv1.ValidatingAdmissionPolicyBinding{}] = cache.ByObject{
-			Label: managedResourceLabelReqSelector,
-		}
-	}
-
-	customCacheOpts := cache.Options{
-		HTTPClient:                  mgr.GetHTTPClient(),
-		Scheme:                      mgr.GetScheme(),
-		Mapper:                      mgr.GetRESTMapper(),
-		ByObject:                    byObject,
-		ReaderFailOnMissingInformer: true,
-	}
-	customCache, err := cache.New(mgr.GetConfig(), customCacheOpts)
-	if err != nil {
-		return nil, err
-	}
-	if _, err = customCache.GetInformer(context.Background(), &v1alpha1.IstioCSR{}); err != nil {
-		return nil, err
-	}
-	if _, err = customCache.GetInformer(context.Background(), &certmanagerv1.Certificate{}); err != nil {
-		return nil, err
-	}
-	if _, err = customCache.GetInformer(context.Background(), &appsv1.Deployment{}); err != nil {
-		return nil, err
-	}
-	if _, err = customCache.GetInformer(context.Background(), &rbacv1.ClusterRole{}); err != nil {
-		return nil, err
-	}
-	if _, err = customCache.GetInformer(context.Background(), &rbacv1.ClusterRoleBinding{}); err != nil {
-		return nil, err
-	}
-	if _, err = customCache.GetInformer(context.Background(), &rbacv1.Role{}); err != nil {
-		return nil, err
-	}
-	if _, err = customCache.GetInformer(context.Background(), &rbacv1.RoleBinding{}); err != nil {
-		return nil, err
-	}
-	if _, err = customCache.GetInformer(context.Background(), &corev1.Service{}); err != nil {
-		return nil, err
-	}
-	if _, err = customCache.GetInformer(context.Background(), &corev1.ServiceAccount{}); err != nil {
-		return nil, err
-	}
-	if _, err = customCache.GetInformer(context.Background(), &corev1.Secret{}); err != nil {
-		return nil, err
-	}
-	if _, err = customCache.GetInformer(context.Background(), &corev1.ConfigMap{}); err != nil {
-		return nil, err
-	}
-	if _, err = customCache.GetInformer(context.Background(), &corev1.Namespace{}); err != nil {
-		return nil, err
-	}
-	// Opt-out env vars that disable installing a policy still need these informers so the
-	// controllers can delete managed objects. The informers follow API availability only.
-	if admissionAPIAvailable {
-		if _, err = customCache.GetInformer(context.Background(), &admissionregistrationv1.ValidatingAdmissionPolicy{}); err != nil {
-			return nil, err
-		}
-		if _, err = customCache.GetInformer(context.Background(), &admissionregistrationv1.ValidatingAdmissionPolicyBinding{}); err != nil {
-			return nil, err
-		}
-	}
-	if _, err = customCache.GetInformer(context.Background(), &certmanagerv1.Issuer{}); err != nil {
-		return nil, err
-	}
-	if _, err = customCache.GetInformer(context.Background(), &certmanagerv1.ClusterIssuer{}); err != nil {
-		return nil, err
-	}
-
-	err = mgr.Add(customCache)
-	if err != nil {
-		return nil, err
-	}
-
-	customClient, err := client.New(mgr.GetConfig(), client.Options{
-		HTTPClient: mgr.GetHTTPClient(),
-		Scheme:     mgr.GetScheme(),
-		Mapper:     mgr.GetRESTMapper(),
-		Cache: &client.CacheOptions{
-			Reader: customCache,
-		},
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	return customClient, nil
 }
 
 // SetupWithManager sets up the controller with the Manager.

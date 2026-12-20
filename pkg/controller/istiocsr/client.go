@@ -31,13 +31,13 @@ type ctrlClient interface {
 	Exists(context.Context, client.ObjectKey, client.Object) (bool, error)
 }
 
-func NewClient(m manager.Manager, admissionAPIAvailable bool) (ctrlClient, error) {
-	c, err := BuildCustomClient(m, admissionAPIAvailable)
-	if err != nil {
-		return nil, fmt.Errorf("failed to build custom client: %w", err)
-	}
+func NewClient(m manager.Manager) (ctrlClient, error) {
+	// Use the manager's client directly instead of creating a custom client.
+	// The manager's client uses the manager's cache, which ensures the reconciler
+	// reads from the same cache that the controller's watches use, preventing
+	// cache mismatch issues (CM-735).
 	return &ctrlClientImpl{
-		Client: c,
+		Client: m.GetClient(),
 	}, nil
 }
 

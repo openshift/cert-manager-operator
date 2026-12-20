@@ -44,7 +44,7 @@ type AdmissionPolicyReconciler struct {
 // NewAdmissionPolicyReconciler returns a reconciler for IstioCSR admission policy opt-outs and
 // the IstioCSR create/update policy.
 func NewAdmissionPolicyReconciler(mgr ctrl.Manager, config AdmissionPolicyConfig) (*AdmissionPolicyReconciler, error) {
-	c, err := NewClient(mgr, config.APIAvailable)
+	c, err := NewClient(mgr)
 	if err != nil {
 		return nil, err
 	}

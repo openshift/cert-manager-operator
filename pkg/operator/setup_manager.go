@@ -13,11 +13,9 @@ import (
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/client-go/discovery"
 	clientscheme "k8s.io/client-go/kubernetes/scheme"
-	"k8s.io/client-go/rest"
 	"k8s.io/klog/v2"
 
 	ctrl "sigs.k8s.io/controller-runtime"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 	ctrllog "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 
@@ -68,10 +66,9 @@ func NewControllerManager() (*Manager, error) {
 
 	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
 		Scheme: scheme,
-		NewClient: func(config *rest.Config, options client.Options) (client.Client, error) {
-			return client.New(config, options)
-		},
-		Logger: ctrl.Log.WithName("operator-manager"),
+		// Shared manager cache for watches and reconciler reads (CM-735).
+		NewCache: istiocsr.NewCacheBuilder(admissionPolicy.APIAvailable),
+		Logger:   ctrl.Log.WithName("operator-manager"),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to create manager: %w", err)
