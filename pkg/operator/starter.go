@@ -202,6 +202,12 @@ func RunOperator(ctx context.Context, cc *controllercmd.ControllerContext, tlsWa
 		return err
 	}
 	controllerConfig := newOperatorControllerConfig(*optAPIServerInformer)
+	if controllerConfig.EnableIstioCSR {
+		controllerConfig.IstioCSRAdmissionPolicy, err = resolveIstioCSRAdmissionPolicyConfig(kubeClient.Discovery(), os.LookupEnv)
+		if err != nil {
+			return fmt.Errorf("failed to resolve IstioCSR admission policy configuration: %w", err)
+		}
+	}
 	if controllerConfig.enabled() {
 		// Create unified manager for all enabled operand controllers
 		manager, err := NewControllerManager(controllerConfig)
