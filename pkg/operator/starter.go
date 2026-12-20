@@ -3,6 +3,7 @@ package operator
 import (
 	"context"
 	"fmt"
+	"os"
 	"time"
 
 	apiextensionsclient "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset"
@@ -162,11 +163,19 @@ func RunOperator(ctx context.Context, cc *controllercmd.ControllerContext) error
 	trustManagerEnabled := featureStatus.IsTrustManagerFeatureGateEnabled()
 
 	if istioCSREnabled || trustManagerEnabled {
-		// Create unified manager for all enabled operand controllers
-		manager, err := NewControllerManager(ControllerConfig{
+		controllerConfig := ControllerConfig{
 			EnableIstioCSR:     istioCSREnabled,
 			EnableTrustManager: trustManagerEnabled,
-		})
+		}
+		if istioCSREnabled {
+			var resolveErr error
+			controllerConfig.IstioCSRAdmissionPolicy, resolveErr = resolveIstioCSRAdmissionPolicyConfig(kubeClient.Discovery(), os.LookupEnv)
+			if resolveErr != nil {
+				return fmt.Errorf("failed to resolve IstioCSR admission policy configuration: %w", resolveErr)
+			}
+		}
+		// Create unified manager for all enabled operand controllers
+		manager, err := NewControllerManager(controllerConfig)
 		if err != nil {
 			return fmt.Errorf("failed to create unified controller manager: %w", err)
 		}
