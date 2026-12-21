@@ -135,3 +135,16 @@ func (r *Reconciler) deleteMachineConfig(ctx context.Context) error {
 	r.log.V(2).Info("deleted MachineConfig", "name", machineConfigName)
 	return nil
 }
+
+// machineConfigExists reports whether the managed MachineConfig exists. A
+// cluster that does not serve the MachineConfig API has none.
+func (r *Reconciler) machineConfigExists(ctx context.Context) (bool, error) {
+	mc := &mcfgv1.MachineConfig{}
+	if err := r.mcReader.Get(ctx, types.NamespacedName{Name: machineConfigName}, mc); err != nil {
+		if errors.IsNotFound(err) || meta.IsNoMatchError(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("failed to get MachineConfig %q: %w", machineConfigName, err)
+	}
+	return true, nil
+}

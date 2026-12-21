@@ -19,6 +19,7 @@ import (
 
 	configv1 "github.com/openshift/api/config/v1"
 	mcfgv1 "github.com/openshift/api/machineconfiguration/v1"
+	operatorv1 "github.com/openshift/api/operator/v1"
 
 	v1alpha1 "github.com/openshift/cert-manager-operator/api/operator/v1alpha1"
 	"github.com/openshift/cert-manager-operator/pkg/controller/common/fakes"
@@ -88,8 +89,12 @@ func TestReconcileGetError(t *testing.T) {
 func TestReconcileDeletion(t *testing.T) {
 	fakeClient := &fakes.FakeCtrlClient{}
 	now := metav1.Now()
-	fakeClient.GetStub = func(_ context.Context, _ client.ObjectKey, obj client.Object) error {
-		proxy := obj.(*v1alpha1.HTTP01Proxy)
+	fakeClient.GetStub = func(_ context.Context, key client.ObjectKey, obj client.Object) error {
+		proxy, ok := obj.(*v1alpha1.HTTP01Proxy)
+		if !ok {
+			// No MachineConfiguration, so no node disruption policies.
+			return errors.NewNotFound(schema.GroupResource{}, key.Name)
+		}
 		proxy.Name = http01proxyObjectName
 		proxy.DeletionTimestamp = &now
 		proxy.Finalizers = []string{finalizer}
@@ -170,8 +175,11 @@ func TestCleanUpMachineConfigAlreadyGone(t *testing.T) {
 func TestReconcileDeletionWithoutFinalizer(t *testing.T) {
 	fakeClient := &fakes.FakeCtrlClient{}
 	now := metav1.Now()
-	fakeClient.GetStub = func(_ context.Context, _ client.ObjectKey, obj client.Object) error {
-		proxy := obj.(*v1alpha1.HTTP01Proxy)
+	fakeClient.GetStub = func(_ context.Context, key client.ObjectKey, obj client.Object) error {
+		proxy, ok := obj.(*v1alpha1.HTTP01Proxy)
+		if !ok {
+			return errors.NewNotFound(schema.GroupResource{}, key.Name)
+		}
 		proxy.Name = http01proxyObjectName
 		proxy.DeletionTimestamp = &now
 		proxy.Finalizers = []string{}
@@ -193,8 +201,9 @@ func TestReconcileDeletionWithoutFinalizer(t *testing.T) {
 }
 
 // stubReconcileGets serves Get calls for a full Reconcile: the HTTP01Proxy
-// (prepared by proxyFn), a BareMetal Infrastructure with the given VIPs, and
-// a MachineConfig that does not exist yet.
+// (prepared by proxyFn), a BareMetal Infrastructure with the given VIPs,
+// a MachineConfig that does not exist yet, and no MachineConfiguration (so
+// no node disruption policies block cleanup).
 func stubReconcileGets(fakeClient *fakes.FakeCtrlClient, apiVIPs, ingressVIPs []string, proxyFn func(*v1alpha1.HTTP01Proxy)) {
 	fakeClient.GetCalls(func(_ context.Context, _ types.NamespacedName, obj client.Object) error {
 		switch o := obj.(type) {
@@ -216,6 +225,8 @@ func stubReconcileGets(fakeClient *fakes.FakeCtrlClient, apiVIPs, ingressVIPs []
 			return nil
 		case *mcfgv1.MachineConfig:
 			return errors.NewNotFound(machineConfigGR, machineConfigName)
+		case *operatorv1.MachineConfiguration:
+			return errors.NewNotFound(machineConfigurationGR, machineConfigurationName)
 		default:
 			return fmt.Errorf("unexpected Get for %T", obj)
 		}
