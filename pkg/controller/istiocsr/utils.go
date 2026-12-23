@@ -444,6 +444,13 @@ func (r *Reconciler) updateCondition(istiocsr *v1alpha1.IstioCSR, prependErr err
 	return prependErr
 }
 
+// countsForIstioCSRSingleton reports whether other reserves the cluster-wide IstioCSR
+// singleton slot. Gate-rejected CRs (no status.istioCSRImage and outside
+// ISTIOCSR_ALLOWED_NAMESPACE) must not block an allowed namespace's IstioCSR.
+func (r *Reconciler) countsForIstioCSRSingleton(other *v1alpha1.IstioCSR) bool {
+	return hasReconciledOperandImage(other) || r.namespaceAllowed(other.GetNamespace())
+}
+
 func (r *Reconciler) disallowMultipleIstioCSRInstances(istiocsr *v1alpha1.IstioCSR) error {
 	statusMessage := fmt.Sprintf("multiple instances of istiocsr exists, %s/%s will not be processed", istiocsr.GetNamespace(), istiocsr.GetName())
 
@@ -471,6 +478,10 @@ func (r *Reconciler) disallowMultipleIstioCSRInstances(istiocsr *v1alpha1.IstioC
 		if item.GetNamespace() == istiocsr.Namespace {
 			continue
 		}
+		// Disallowed, never-reconciled CRs do not reserve the singleton slot.
+		if !r.countsForIstioCSRSingleton(&item) {
+			continue
+		}
 		if item.CreationTimestamp.Time.Before(istiocsr.CreationTimestamp.Time) ||
 			// Even when timestamps are equal will skip processing. And if this ends
 			// up in ignoring all istiocsr instances, which means user must have created
@@ -481,19 +492,21 @@ func (r *Reconciler) disallowMultipleIstioCSRInstances(istiocsr *v1alpha1.IstioC
 		}
 	}
 
-	if ignoreProcessing {
-		var condUpdateErr, annUpdateErr error
-		if istiocsr.Status.ConditionalStatus.SetCondition(v1alpha1.Ready, metav1.ConditionFalse, v1alpha1.ReasonFailed, statusMessage) {
-			condUpdateErr = r.updateCondition(istiocsr, nil)
+	if !ignoreProcessing {
+		return nil
+	}
+
+	var condUpdateErr, annUpdateErr error
+	if istiocsr.Status.ConditionalStatus.SetCondition(v1alpha1.Ready, metav1.ConditionFalse, v1alpha1.ReasonFailed, statusMessage) {
+		condUpdateErr = r.updateCondition(istiocsr, nil)
+	}
+	if addProcessingRejectedAnnotation(istiocsr) {
+		if err := r.UpdateWithRetry(r.ctx, istiocsr); err != nil {
+			annUpdateErr = fmt.Errorf("failed to update reject processing annotation to %s/%s: %w", istiocsr.GetNamespace(), istiocsr.GetName(), err)
 		}
-		if addProcessingRejectedAnnotation(istiocsr) {
-			if err := r.UpdateWithRetry(r.ctx, istiocsr); err != nil {
-				annUpdateErr = fmt.Errorf("failed to update reject processing annotation to %s/%s: %w", istiocsr.GetNamespace(), istiocsr.GetName(), err)
-			}
-		}
-		if condUpdateErr != nil || annUpdateErr != nil {
-			return utilerrors.NewAggregate([]error{condUpdateErr, annUpdateErr})
-		}
+	}
+	if condUpdateErr != nil || annUpdateErr != nil {
+		return utilerrors.NewAggregate([]error{condUpdateErr, annUpdateErr})
 	}
 
 	return NewMultipleInstanceError(fmt.Errorf("%s", statusMessage))
