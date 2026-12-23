@@ -52,6 +52,11 @@ func testReconciler(t *testing.T) *Reconciler {
 		eventRecorder: record.NewFakeRecorder(100),
 		log:           testr.New(t),
 		scheme:        library.Scheme,
+		// Allow the default test namespace so existing reconcile tests keep exercising the
+		// happy path; allowlist gate tests override admissionPolicy.AllowedNamespaces.
+		admissionPolicy: AdmissionPolicyConfig{
+			AllowedNamespaces: []string{testIstioCSRNamespace},
+		},
 	}
 	// By default the direct reader sees what the fake client's Exists reports, so the cache and
 	// the API server agree. Tests that model a cache miss replace apiReader.

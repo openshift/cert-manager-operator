@@ -109,6 +109,16 @@ func (r *Reconciler) removeFinalizer(ctx context.Context, istiocsr *v1alpha1.Ist
 	return nil
 }
 
+// isProcessedForAllowlist reports whether the operator has reconciled this IstioCSR
+// far enough to record status.istioCSRImage. Used only for ISTIOCSR_ALLOWED_NAMESPACES
+// grandfathering: that field is written via istiocsrs/status, is preserved across
+// reconciliation failures, and cannot be forged by subjects without status access.
+// Create-recon detection continues to use containsProcessedAnnotation, matching later
+// operator versions.
+func isProcessedForAllowlist(istiocsr *v1alpha1.IstioCSR) bool {
+	return istiocsr.Status.IstioCSRImage != ""
+}
+
 func containsProcessedAnnotation(istiocsr *v1alpha1.IstioCSR) bool {
 	_, exist := istiocsr.GetAnnotations()[controllerProcessedAnnotation]
 	return exist

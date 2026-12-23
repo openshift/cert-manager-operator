@@ -89,6 +89,16 @@ func resolveIstioCSRAdmissionPolicyConfig(discoveryClient discovery.DiscoveryInt
 		setupLog.Info("IstioCSR namespace-scoped ConfigMap RBAC is disabled by environment variable",
 			"envVar", istiocsr.DisableIstioCSRNamespacedRBACEnvVarName)
 	}
+
+	config.AllowedNamespaces = istiocsr.AllowedNamespacesFromEnv(lookupEnv)
+	if len(config.AllowedNamespaces) == 0 {
+		setupLog.Info("IstioCSR allowed namespaces is empty; new IstioCSR resources will not be processed until namespaces are configured",
+			"envVar", istiocsr.IstioCSRAllowedNamespacesEnvVarName)
+	} else {
+		setupLog.Info("IstioCSR initial create restricted to allowed namespaces",
+			"envVar", istiocsr.IstioCSRAllowedNamespacesEnvVarName,
+			"allowedNamespaces", config.AllowedNamespaces)
+	}
 	return config, nil
 }
 

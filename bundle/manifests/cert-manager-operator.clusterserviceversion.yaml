@@ -250,7 +250,7 @@ metadata:
     features.operators.openshift.io/token-auth-aws: "true"
     features.operators.openshift.io/token-auth-azure: "true"
     features.operators.openshift.io/token-auth-gcp: "true"
-    olm.skipRange: '>=1.17.2 <1.17.3'
+    olm.skipRange: '>=1.17.3 <1.17.4'
     operator.openshift.io/uninstall-message: The cert-manager Operator for Red Hat
       OpenShift will be removed from cert-manager-operator namespace. If your Operator
       configured any off-cluster resources, these will continue to run and require
@@ -271,7 +271,7 @@ metadata:
     operatorframework.io/arch.ppc64le: supported
     operatorframework.io/arch.s390x: supported
     operatorframework.io/os.linux: supported
-  name: cert-manager-operator.v1.17.3
+  name: cert-manager-operator.v1.17.4
   namespace: cert-manager-operator
 spec:
   apiservicedefinitions: {}
@@ -699,7 +699,7 @@ spec:
                 - name: ISTIOCSR_OPERAND_IMAGE_VERSION
                   value: 0.14.0
                 - name: OPERATOR_IMAGE_VERSION
-                  value: 1.17.3
+                  value: 1.17.4
                 - name: OPERATOR_LOG_LEVEL
                   value: "2"
                 - name: TRUSTED_CA_CONFIGMAP_NAME
@@ -708,6 +708,7 @@ spec:
                 - name: DISABLE_ISTIOCSR_ADMISSION_POLICY
                 - name: DISABLE_ISTIOCSR_CONFIGMAP_CREATE_POLICY
                 - name: DISABLE_ISTIOCSR_NAMESPACED_RBAC
+                - name: ISTIOCSR_ALLOWED_NAMESPACES
                 image: openshift.io/cert-manager-operator:latest
                 imagePullPolicy: IfNotPresent
                 name: cert-manager-operator
@@ -806,5 +807,5 @@ spec:
     name: cert-manager-acmesolver
   - image: quay.io/jetstack/cert-manager-istio-csr:v0.14.0
     name: cert-manager-istiocsr
-  replaces: cert-manager-operator.v1.17.2
-  version: 1.17.3
+  replaces: cert-manager-operator.v1.17.3
+  version: 1.17.4

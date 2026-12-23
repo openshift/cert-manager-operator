@@ -97,7 +97,7 @@ spec:
             - name: ISTIOCSR_OPERAND_IMAGE_VERSION
               value: 0.14.0
             - name: OPERATOR_IMAGE_VERSION
-              value: 1.17.3
+              value: 1.17.4
             - name: OPERATOR_LOG_LEVEL
               value: '2'
             - name: TRUSTED_CA_CONFIGMAP_NAME
@@ -106,6 +106,7 @@ spec:
             - name: DISABLE_ISTIOCSR_ADMISSION_POLICY
             - name: DISABLE_ISTIOCSR_CONFIGMAP_CREATE_POLICY
             - name: DISABLE_ISTIOCSR_NAMESPACED_RBAC
+            - name: ISTIOCSR_ALLOWED_NAMESPACES
           image: controller:latest
           imagePullPolicy: IfNotPresent
           name: cert-manager-operator

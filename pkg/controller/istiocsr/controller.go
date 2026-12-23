@@ -289,6 +289,14 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return ctrl.Result{}, nil
 	}
 
+	// Gate initial create on ISTIOCSR_ALLOWED_NAMESPACES before adding a finalizer so a
+	// never-processed, disallowed IstioCSR stays easy to delete. Already-processed CRs
+	// (non-empty status.istioCSRImage) continue regardless of the allowlist. Do not use the
+	// processed annotation here: namespace admin/edit can forge it.
+	if !isProcessedForAllowlist(istiocsr) && !r.namespaceAllowed(istiocsr.GetNamespace()) {
+		return r.rejectDisallowedNamespace(istiocsr)
+	}
+
 	// Set finalizers on the istiocsr.openshift.operator.io resource
 	if err := r.addFinalizer(ctx, istiocsr); err != nil {
 		return ctrl.Result{}, fmt.Errorf("failed to update %q istiocsr.openshift.operator.io with finalizers: %w", req.NamespacedName, err)
@@ -353,7 +361,7 @@ func (r *Reconciler) processReconcileRequest(istiocsr *v1alpha1.IstioCSR, req ty
 		}
 	}
 
-	// Set both conditions atomically before updating status on success
+	// Set conditions atomically before updating status on success.
 	degradedChanged := istiocsr.Status.SetCondition(v1alpha1.Degraded, metav1.ConditionFalse, v1alpha1.ReasonReady, "")
 	readyChanged := istiocsr.Status.SetCondition(v1alpha1.Ready, metav1.ConditionTrue, v1alpha1.ReasonReady, "reconciliation successful")
 
