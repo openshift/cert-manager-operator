@@ -18,8 +18,8 @@ const (
 
 	// controllerProcessedAnnotation is the annotation added to istiocsr resource once after
 	// successful reconciliation by the controller. Used for create-recon detection (same as
-	// later operator versions). Allowlist grandfathering uses status.istioCSRImage instead
-	// because this annotation is forgeable by namespace admin/edit.
+	// later operator versions). The ISTIOCSR_ALLOWED_NAMESPACES gate uses status.istioCSRImage
+	// instead because this annotation is forgeable by namespace admin/edit.
 	controllerProcessedAnnotation = "operator.openshift.io/istio-csr-processed"
 
 	// controllerProcessingRejectedAnnotation is the annotation added to istiocsr resource when multiple

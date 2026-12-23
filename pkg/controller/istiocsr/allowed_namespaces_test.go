@@ -87,13 +87,13 @@ func TestReconcileAllowedNamespacesGate(t *testing.T) {
 			name:              "unprocessed with empty allowlist is rejected without finalizer",
 			allowedNamespaces: nil,
 			wantReadyFalse:    true,
-			wantReadyMessage:  "istiocsr istiocsr-test-ns/istiocsr-test-resource namespace is not in ISTIOCSR_ALLOWED_NAMESPACES and will not be processed",
+			wantReadyMessage:  "namespace istiocsr-test-ns is not in ISTIOCSR_ALLOWED_NAMESPACES: ; istiocsr istiocsr-test-ns/istiocsr-test-resource will not be processed",
 		},
 		{
 			name:              "unprocessed outside allowlist is rejected without finalizer",
 			allowedNamespaces: []string{"istio-system"},
 			wantReadyFalse:    true,
-			wantReadyMessage:  "istiocsr istiocsr-test-ns/istiocsr-test-resource namespace is not in ISTIOCSR_ALLOWED_NAMESPACES and will not be processed",
+			wantReadyMessage:  "namespace istiocsr-test-ns is not in ISTIOCSR_ALLOWED_NAMESPACES: istio-system; istiocsr istiocsr-test-ns/istiocsr-test-resource will not be processed",
 		},
 		{
 			name:                "unprocessed in allowlist proceeds to reconcile",
@@ -208,15 +208,15 @@ func TestReconcileAllowedNamespacesGate(t *testing.T) {
 	}
 }
 
-func TestIsProcessedForAllowlist(t *testing.T) {
-	assert.False(t, isProcessedForAllowlist(testIstioCSR()))
+func TestHasReconciledOperandImage(t *testing.T) {
+	assert.False(t, hasReconciledOperandImage(testIstioCSR()))
 
 	withImage := testIstioCSR()
 	withImage.Status.IstioCSRImage = "registry.example/istiocsr:latest"
-	assert.True(t, isProcessedForAllowlist(withImage))
+	assert.True(t, hasReconciledOperandImage(withImage))
 
-	// Annotation alone is not enough for allowlist grandfathering (forgeable).
+	// Annotation alone does not set status.istioCSRImage (forgeable).
 	withAnnotation := testIstioCSR()
 	withAnnotation.Annotations = map[string]string{controllerProcessedAnnotation: "true"}
-	assert.False(t, isProcessedForAllowlist(withAnnotation))
+	assert.False(t, hasReconciledOperandImage(withAnnotation))
 }

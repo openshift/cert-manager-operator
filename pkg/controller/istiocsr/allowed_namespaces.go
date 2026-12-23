@@ -15,8 +15,9 @@ const (
 	// IstioCSRAllowedNamespacesEnvVarName is the operator environment variable that lists
 	// namespaces where a new IstioCSR may be processed. It can be set on the OLM Subscription
 	// with spec.config.env. Comma-separated namespace names; empty or unset means no namespace
-	// is allowed for an initial create. Already-processed IstioCSR resources (non-empty
-	// status.istioCSRImage) continue to reconcile regardless of this list.
+	// is allowed for an initial create. IstioCSR resources that already have a non-empty
+	// status.istioCSRImage continue to reconcile regardless of this list; removing a
+	// namespace does not uninstall that IstioCSR — cluster-admin must clean it up.
 	IstioCSRAllowedNamespacesEnvVarName = "ISTIOCSR_ALLOWED_NAMESPACES"
 )
 
@@ -61,8 +62,11 @@ func (r *Reconciler) namespaceAllowed(namespace string) bool {
 // It does not add a finalizer so the object remains easy to delete.
 func (r *Reconciler) rejectDisallowedNamespace(istiocsr *v1alpha1.IstioCSR) (ctrl.Result, error) {
 	statusMessage := fmt.Sprintf(
-		"istiocsr %s/%s namespace is not in %s and will not be processed",
-		istiocsr.GetNamespace(), istiocsr.GetName(), IstioCSRAllowedNamespacesEnvVarName,
+		"namespace %s is not in ISTIOCSR_ALLOWED_NAMESPACES: %s; istiocsr %s/%s will not be processed",
+		istiocsr.GetNamespace(),
+		strings.Join(r.admissionPolicy.AllowedNamespaces, ","),
+		istiocsr.GetNamespace(),
+		istiocsr.GetName(),
 	)
 	r.log.Info(statusMessage,
 		"namespace", istiocsr.GetNamespace(),

@@ -92,9 +92,6 @@ var _ = Describe("Istio-CSR", Ordered, Label("TechPreview", "Feature:IstioCSR"),
 		err := VerifyHealthyOperatorConditions(certmanageroperatorclient.OperatorV1alpha1())
 		Expect(err).NotTo(HaveOccurred(), "Operator is expected to be available")
 
-		By("removing leftover IstioCSR operands so the singleton default CR can be recreated")
-		Expect(cleanupAllIstioCSROperands(ctx, loader)).NotTo(HaveOccurred())
-
 		By("creating cluster issuer")
 		loader.CreateFromFile(testassets.ReadFile, filepath.Join("testdata", "self_signed", "cluster_issuer.yaml"), ns.Name)
 		DeferCleanup(func() {
