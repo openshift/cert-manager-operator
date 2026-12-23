@@ -69,11 +69,11 @@ type AdmissionPolicyConfig struct {
 	// istioDataPlaneNamespaceSelector; only the RBAC narrowing is skipped.
 	NamespacedRBACDisabled bool
 
-	// AllowedNamespaces is the set of namespaces where an unprocessed IstioCSR may be
-	// reconciled. Parsed from IstioCSRAllowedNamespacesEnvVarName at startup. Nil or empty
-	// means no namespace is allowed for an initial create. Already-processed IstioCSR
-	// resources are not gated by this list.
-	AllowedNamespaces []string
+	// AllowedNamespace is the single namespace where an unprocessed IstioCSR may be
+	// reconciled. Parsed from IstioCSRAllowedNamespaceEnvVarName at startup. Empty means
+	// no namespace is allowed for an initial create. IstioCSR resources that already have
+	// status.istioCSRImage are not gated by this value.
+	AllowedNamespace string
 
 	// OperatorUsername is the user name of the operator's own service account. The operator
 	// updates IstioCSR objects (finalizer, status), so the IstioCSR create/update

@@ -106,7 +106,7 @@ spec:
             - name: DISABLE_ISTIOCSR_ADMISSION_POLICY
             - name: DISABLE_ISTIOCSR_CONFIGMAP_CREATE_POLICY
             - name: DISABLE_ISTIOCSR_NAMESPACED_RBAC
-            - name: ISTIOCSR_ALLOWED_NAMESPACES
+            - name: ISTIOCSR_ALLOWED_NAMESPACE
           image: controller:latest
           imagePullPolicy: IfNotPresent
           name: cert-manager-operator

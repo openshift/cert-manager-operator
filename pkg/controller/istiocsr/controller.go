@@ -289,10 +289,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return ctrl.Result{}, nil
 	}
 
-	// Gate initial create on ISTIOCSR_ALLOWED_NAMESPACES before adding a finalizer so a
+	// Gate initial create on ISTIOCSR_ALLOWED_NAMESPACE before adding a finalizer so a
 	// never-reconciled, disallowed IstioCSR stays easy to delete. CRs that already have
-	// status.istioCSRImage continue regardless of the allowlist; removing a namespace from
-	// the list does not stop an existing IstioCSR — cluster-admin must uninstall/cleanup
+	// status.istioCSRImage continue regardless of the configured namespace; changing the
+	// env var does not stop an existing IstioCSR — cluster-admin must uninstall/cleanup
 	// that namespace's IstioCSR and operand. Do not use the processed annotation here:
 	// namespace admin/edit can forge it.
 	if !hasReconciledOperandImage(istiocsr) && !r.namespaceAllowed(istiocsr.GetNamespace()) {

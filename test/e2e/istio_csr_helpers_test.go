@@ -90,7 +90,7 @@ func expectIstioCSROperandReady(ctx context.Context, clientset *kubernetes.Clien
 }
 
 // waitForIstioCSRNamespaceRejected waits until the IstioCSR reports Ready=False because its
-// namespace is outside ISTIOCSR_ALLOWED_NAMESPACES.
+// namespace is outside ISTIOCSR_ALLOWED_NAMESPACE.
 func waitForIstioCSRNamespaceRejected(ctx context.Context, namespace string) (*v1alpha1.IstioCSR, error) {
 	var last *v1alpha1.IstioCSR
 	err := wait.PollUntilContextTimeout(ctx, fastPollInterval, lowTimeout, true, func(ctx context.Context) (bool, error) {
@@ -109,7 +109,7 @@ func waitForIstioCSRNamespaceRejected(ctx context.Context, namespace string) (*v
 		if ready.Status != metav1.ConditionFalse {
 			return false, nil
 		}
-		if !strings.Contains(ready.Message, istiocsr.IstioCSRAllowedNamespacesEnvVarName) {
+		if !strings.Contains(ready.Message, istiocsr.IstioCSRAllowedNamespaceEnvVarName) {
 			return false, nil
 		}
 		return true, nil
@@ -165,37 +165,37 @@ func deleteIstioCSROperandDeployment(ctx context.Context, clientset *kubernetes.
 	})
 }
 
-// setIstioCSRAllowedNamespaces patches the Subscription env and waits for the operator Deployment
+// setIstioCSRAllowedNamespace patches the Subscription env and waits for the operator Deployment
 // to pick up the value. An empty value removes the env var.
-func setIstioCSRAllowedNamespaces(ctx context.Context, loader library.DynamicResourceLoader, namespaces string) error {
-	envName := istiocsr.IstioCSRAllowedNamespacesEnvVarName
-	if err := patchSubscriptionWithEnvVars(ctx, loader, map[string]string{envName: namespaces}); err != nil {
+func setIstioCSRAllowedNamespace(ctx context.Context, loader library.DynamicResourceLoader, namespace string) error {
+	envName := istiocsr.IstioCSRAllowedNamespaceEnvVarName
+	if err := patchSubscriptionWithEnvVars(ctx, loader, map[string]string{envName: namespace}); err != nil {
 		return err
 	}
-	if namespaces == "" {
+	if namespace == "" {
 		return waitForDeploymentEnvVarRemovedAndRollout(ctx, operatorNamespace, operatorDeploymentName, envName, highTimeout)
 	}
-	return waitForDeploymentEnvVarAndRollout(ctx, operatorNamespace, operatorDeploymentName, envName, namespaces, highTimeout)
+	return waitForDeploymentEnvVarAndRollout(ctx, operatorNamespace, operatorDeploymentName, envName, namespace, highTimeout)
 }
 
-// ensureIstioCSRAllowedNamespacesForSuite waits for ISTIOCSR_ALLOWED_NAMESPACES to appear on the
+// ensureIstioCSRAllowedNamespaceForSuite waits for ISTIOCSR_ALLOWED_NAMESPACE to appear on the
 // operator Deployment when it is OLM-managed. The caller is expected to have already patched the
 // Subscription. local-run (0 replicas) skips the rollout wait.
-func ensureIstioCSRAllowedNamespacesForSuite(ctx context.Context, loader library.DynamicResourceLoader, namespace string) {
+func ensureIstioCSRAllowedNamespaceForSuite(ctx context.Context, loader library.DynamicResourceLoader, namespace string) {
 	installed, err := certManagerOperatorSubscriptionInstalled(ctx, loader)
 	Expect(err).NotTo(HaveOccurred(), "checking whether the operator Subscription is installed")
 	if !installed {
-		By("skipping ISTIOCSR_ALLOWED_NAMESPACES rollout wait; operator is not installed through an OLM Subscription")
+		By("skipping ISTIOCSR_ALLOWED_NAMESPACE rollout wait; operator is not installed through an OLM Subscription")
 		return
 	}
 	olmManaged, err := operatorDeploymentManagedByOLM(ctx)
 	Expect(err).NotTo(HaveOccurred(), "checking whether the operator Deployment is managed by OLM")
 	if !olmManaged {
-		By("skipping ISTIOCSR_ALLOWED_NAMESPACES rollout wait; operator Deployment has 0 replicas (local-run)")
+		By("skipping ISTIOCSR_ALLOWED_NAMESPACE rollout wait; operator Deployment has 0 replicas (local-run)")
 		return
 	}
 
-	envName := istiocsr.IstioCSRAllowedNamespacesEnvVarName
+	envName := istiocsr.IstioCSRAllowedNamespaceEnvVarName
 	By(fmt.Sprintf("waiting for operator deployment to pick up %s=%s", envName, namespace))
 	Expect(waitForDeploymentEnvVarAndRollout(ctx, operatorNamespace, operatorDeploymentName, envName, namespace, highTimeout)).To(Succeed(),
 		"waiting for operator deployment to pick up %s=%s", envName, namespace)

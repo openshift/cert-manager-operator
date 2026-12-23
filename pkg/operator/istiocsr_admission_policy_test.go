@@ -103,19 +103,19 @@ func TestResolveIstioCSRAdmissionPolicyConfig(t *testing.T) {
 			want:      istiocsr.AdmissionPolicyConfig{APIAvailable: true, NamespacedRBACDisabled: true, OperatorUsername: defaultUsername},
 		},
 		{
-			name:      "allowed namespaces env var is parsed",
+			name:      "allowed namespace env var is parsed",
 			discovery: fakeAdmissionDiscovery("validatingadmissionpolicies", "validatingadmissionpolicybindings"),
-			env:       map[string]string{istiocsr.IstioCSRAllowedNamespacesEnvVarName: "istio-system, mesh-ns"},
+			env:       map[string]string{istiocsr.IstioCSRAllowedNamespaceEnvVarName: "istio-system"},
 			want: istiocsr.AdmissionPolicyConfig{
-				APIAvailable:      true,
-				AllowedNamespaces: []string{"istio-system", "mesh-ns"},
-				OperatorUsername:  defaultUsername,
+				APIAvailable:     true,
+				AllowedNamespace: "istio-system",
+				OperatorUsername: defaultUsername,
 			},
 		},
 		{
-			name:      "empty allowed namespaces env var yields no namespaces",
+			name:      "empty allowed namespace env var yields no namespace",
 			discovery: fakeAdmissionDiscovery("validatingadmissionpolicies", "validatingadmissionpolicybindings"),
-			env:       map[string]string{istiocsr.IstioCSRAllowedNamespacesEnvVarName: ""},
+			env:       map[string]string{istiocsr.IstioCSRAllowedNamespaceEnvVarName: ""},
 			want:      istiocsr.AdmissionPolicyConfig{APIAvailable: true, OperatorUsername: defaultUsername},
 		},
 		{

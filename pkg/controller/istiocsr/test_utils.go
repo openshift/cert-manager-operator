@@ -53,9 +53,9 @@ func testReconciler(t *testing.T) *Reconciler {
 		log:           testr.New(t),
 		scheme:        library.Scheme,
 		// Allow the default test namespace so existing reconcile tests keep exercising the
-		// happy path; allowlist gate tests override admissionPolicy.AllowedNamespaces.
+		// happy path; allowlist gate tests override admissionPolicy.AllowedNamespace.
 		admissionPolicy: AdmissionPolicyConfig{
-			AllowedNamespaces: []string{testIstioCSRNamespace},
+			AllowedNamespace: testIstioCSRNamespace,
 		},
 	}
 	// By default the direct reader sees what the fake client's Exists reports, so the cache and

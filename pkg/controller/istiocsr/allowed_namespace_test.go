@@ -18,36 +18,36 @@ import (
 	"github.com/openshift/cert-manager-operator/pkg/controller/istiocsr/fakes"
 )
 
-func TestAllowedNamespacesFromEnv(t *testing.T) {
+func TestAllowedNamespaceFromEnv(t *testing.T) {
 	tests := []struct {
 		name string
 		env  map[string]string
-		want []string
+		want string
 	}{
 		{
-			name: "absent means no allowed namespaces",
+			name: "absent means no allowed namespace",
 			env:  nil,
-			want: nil,
+			want: "",
 		},
 		{
-			name: "empty means no allowed namespaces",
-			env:  map[string]string{IstioCSRAllowedNamespacesEnvVarName: ""},
-			want: nil,
+			name: "empty means no allowed namespace",
+			env:  map[string]string{IstioCSRAllowedNamespaceEnvVarName: ""},
+			want: "",
+		},
+		{
+			name: "whitespace-only means no allowed namespace",
+			env:  map[string]string{IstioCSRAllowedNamespaceEnvVarName: "   "},
+			want: "",
 		},
 		{
 			name: "single namespace",
-			env:  map[string]string{IstioCSRAllowedNamespacesEnvVarName: "istio-system"},
-			want: []string{"istio-system"},
+			env:  map[string]string{IstioCSRAllowedNamespaceEnvVarName: "istio-system"},
+			want: "istio-system",
 		},
 		{
-			name: "multiple namespaces with whitespace",
-			env:  map[string]string{IstioCSRAllowedNamespacesEnvVarName: " istio-system , mesh-ns , "},
-			want: []string{"istio-system", "mesh-ns"},
-		},
-		{
-			name: "only commas and spaces yields empty",
-			env:  map[string]string{IstioCSRAllowedNamespacesEnvVarName: " , , "},
-			want: nil,
+			name: "trims surrounding whitespace",
+			env:  map[string]string{IstioCSRAllowedNamespaceEnvVarName: " istio-system "},
+			want: "istio-system",
 		},
 	}
 	for _, tt := range tests {
@@ -59,24 +59,26 @@ func TestAllowedNamespacesFromEnv(t *testing.T) {
 				value, ok := tt.env[key]
 				return value, ok
 			}
-			assert.Equal(t, tt.want, AllowedNamespacesFromEnv(lookup))
+			assert.Equal(t, tt.want, AllowedNamespaceFromEnv(lookup))
 		})
 	}
 }
 
-func TestIsNamespaceAllowed(t *testing.T) {
-	assert.False(t, isNamespaceAllowed("istio-system", nil))
-	assert.False(t, isNamespaceAllowed("istio-system", []string{}))
-	assert.False(t, isNamespaceAllowed("other", []string{"istio-system"}))
-	assert.True(t, isNamespaceAllowed("istio-system", []string{"istio-system", "mesh-ns"}))
+func TestNamespaceAllowed(t *testing.T) {
+	r := &Reconciler{admissionPolicy: AdmissionPolicyConfig{}}
+	assert.False(t, r.namespaceAllowed("istio-system"))
+
+	r.admissionPolicy.AllowedNamespace = "istio-system"
+	assert.False(t, r.namespaceAllowed("other"))
+	assert.True(t, r.namespaceAllowed("istio-system"))
 }
 
-func TestReconcileAllowedNamespacesGate(t *testing.T) {
+func TestReconcileAllowedNamespaceGate(t *testing.T) {
 	t.Setenv("RELATED_IMAGE_CERT_MANAGER_ISTIOCSR", "registry.redhat.io/cert-manager/cert-manager-istio-csr-rhel9:latest")
 
 	tests := []struct {
 		name                string
-		allowedNamespaces   []string
+		allowedNamespace    string
 		seedStatus          func(*v1alpha1.IstioCSR)
 		wantReadyFalse      bool
 		wantReadyMessage    string
@@ -84,26 +86,26 @@ func TestReconcileAllowedNamespacesGate(t *testing.T) {
 		wantReconcileCreate bool
 	}{
 		{
-			name:              "unprocessed with empty allowlist is rejected without finalizer",
-			allowedNamespaces: nil,
-			wantReadyFalse:    true,
-			wantReadyMessage:  "namespace istiocsr-test-ns is not in ISTIOCSR_ALLOWED_NAMESPACES: ; istiocsr istiocsr-test-ns/istiocsr-test-resource will not be processed",
+			name:             "unprocessed with empty allowlist is rejected without finalizer",
+			allowedNamespace: "",
+			wantReadyFalse:   true,
+			wantReadyMessage: "namespace istiocsr-test-ns is not in ISTIOCSR_ALLOWED_NAMESPACE: ; istiocsr istiocsr-test-ns/istiocsr-test-resource will not be processed",
 		},
 		{
-			name:              "unprocessed outside allowlist is rejected without finalizer",
-			allowedNamespaces: []string{"istio-system"},
-			wantReadyFalse:    true,
-			wantReadyMessage:  "namespace istiocsr-test-ns is not in ISTIOCSR_ALLOWED_NAMESPACES: istio-system; istiocsr istiocsr-test-ns/istiocsr-test-resource will not be processed",
+			name:             "unprocessed outside allowed namespace is rejected without finalizer",
+			allowedNamespace: "istio-system",
+			wantReadyFalse:   true,
+			wantReadyMessage: "namespace istiocsr-test-ns is not in ISTIOCSR_ALLOWED_NAMESPACE: istio-system; istiocsr istiocsr-test-ns/istiocsr-test-resource will not be processed",
 		},
 		{
-			name:                "unprocessed in allowlist proceeds to reconcile",
-			allowedNamespaces:   []string{testIstioCSRNamespace},
+			name:                "unprocessed in allowed namespace proceeds to reconcile",
+			allowedNamespace:    testIstioCSRNamespace,
 			wantFinalizerUpdate: true,
 			wantReconcileCreate: true,
 		},
 		{
-			name:              "processed outside allowlist still reconciles",
-			allowedNamespaces: []string{"istio-system"},
+			name:             "reconciled outside allowed namespace still reconciles",
+			allowedNamespace: "istio-system",
 			seedStatus: func(istiocsr *v1alpha1.IstioCSR) {
 				istiocsr.Status.IstioCSRImage = "registry.redhat.io/cert-manager/cert-manager-istio-csr-rhel9:latest"
 			},
@@ -115,7 +117,7 @@ func TestReconcileAllowedNamespacesGate(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			r := testReconciler(t)
-			r.admissionPolicy.AllowedNamespaces = tt.allowedNamespaces
+			r.admissionPolicy.AllowedNamespace = tt.allowedNamespace
 
 			seed := func() *v1alpha1.IstioCSR {
 				istiocsr := testIstioCSR()
