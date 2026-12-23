@@ -55,34 +55,42 @@ var _ = Describe("Istio-CSR", Ordered, Label("TechPreview", "Feature:IstioCSR"),
 		return csr
 	}
 
+	var ns *corev1.Namespace
+
 	BeforeAll(func() {
 		var err error
 		clientset, err = kubernetes.NewForConfig(cfg)
 		Expect(err).Should(BeNil())
 
-		By("enable IstioCSR addon feature by patching subscription object")
+		By("creating a shared test namespace for IstioCSR specs")
+		// Use a generated name: the real istio-system namespace may already exist when OSSM smoke tests run.
+		// Shared across Ordered specs to avoid per-It ISTIOCSR_ALLOWED_NAMESPACE operator rollouts.
+		namespace, err := loader.CreateTestingNS("istio-csr-e2e", false)
+		Expect(err).NotTo(HaveOccurred())
+		ns = namespace
+		DeferCleanup(func() {
+			By("deleting the shared test namespace")
+			loader.DeleteTestingNS(ns.Name, func() bool { return CurrentSpecReport().Failed() })
+		})
+
+		By("enable IstioCSR addon feature and allowed namespace by patching subscription object")
 		err = patchSubscriptionWithEnvVars(ctx, loader, map[string]string{
-			"UNSUPPORTED_ADDON_FEATURES": "IstioCSR=true",
-			"OPERATOR_LOG_LEVEL":         "6",
+			"UNSUPPORTED_ADDON_FEATURES":                  "IstioCSR=true",
+			"OPERATOR_LOG_LEVEL":                          "6",
+			testutils.IstioCSRAllowedNamespaceEnvVarName: ns.Name,
 		})
 		Expect(err).NotTo(HaveOccurred())
+
+		ensureIstioCSRAllowedNamespaceForSuite(ctx, loader, ns.Name)
 
 		By("removing leftover IstioCSR operands from earlier suites in the same job")
 		Expect(cleanupAllIstioCSROperands(ctx, loader)).NotTo(HaveOccurred())
 	})
 
-	var ns *corev1.Namespace
-
 	BeforeEach(func() {
 		By("waiting for operator status to become available")
 		err := VerifyHealthyOperatorConditions(certmanageroperatorclient.OperatorV1alpha1())
 		Expect(err).NotTo(HaveOccurred(), "Operator is expected to be available")
-
-		By("creating a test namespace")
-		// Use a generated name: the real istio-system namespace may already exist when OSSM smoke tests run.
-		namespace, err := loader.CreateTestingNS("istio-csr-e2e", false)
-		Expect(err).NotTo(HaveOccurred())
-		ns = namespace
 
 		By("creating cluster issuer")
 		loader.CreateFromFile(testassets.ReadFile, filepath.Join("testdata", "self_signed", "cluster_issuer.yaml"), ns.Name)
@@ -113,9 +121,6 @@ var _ = Describe("Istio-CSR", Ordered, Label("TechPreview", "Feature:IstioCSR"),
 			clientset.RbacV1().ClusterRoleBindings().DeleteCollection(ctx, metav1.DeleteOptions{}, metav1.ListOptions{
 				LabelSelector: "app.kubernetes.io/name=cert-manager-istio-csr",
 			})
-
-			By("deleting the test namespace")
-			loader.DeleteTestingNS(ns.Name, func() bool { return CurrentSpecReport().Failed() })
 		})
 	})
 
@@ -612,13 +617,13 @@ var _ = Describe("Istio-CSR", Ordered, Label("TechPreview", "Feature:IstioCSR"),
 		})
 
 		AfterAll(func() {
-			By("restoring the original opt-out value on the Subscription")
+				By("restoring the original opt-out value on the Subscription")
 			Expect(patchSubscriptionWithEnvVars(ctx, loader, map[string]string{envName: originalEnv})).To(Succeed(),
 				"restoring %s on the Subscription", envName)
 			if originalEnv == "" {
 				Expect(waitForDeploymentEnvVarRemovedAndRollout(ctx, operatorNamespace, operatorDeploymentName, envName, highTimeout)).To(Succeed(),
 					"waiting for %s to be removed from the operator deployment", envName)
-			} else {
+				} else {
 				Expect(waitForDeploymentEnvVarAndRollout(ctx, operatorNamespace, operatorDeploymentName, envName, originalEnv, highTimeout)).To(Succeed(),
 					"waiting for operator deployment to restore %s=%s", envName, originalEnv)
 			}
@@ -653,6 +658,106 @@ var _ = Describe("Istio-CSR", Ordered, Label("TechPreview", "Feature:IstioCSR"),
 			Eventually(func() (bool, error) {
 				return istioCSRWritePolicyInstalled(ctx, clientset)
 			}, lowTimeout, fastPollInterval).Should(BeTrue(), "IstioCSR write policy and binding should be restored after opt-out is cleared")
+		})
+	})
+
+	Context("IstioCSR allowed namespace [apigroup:operator.openshift.io]", Ordered, func() {
+		const disallowedNamespace = "istio-csr-e2e-not-allowed"
+		var originalAllowedNamespace string
+
+		BeforeAll(func() {
+			installed, err := certManagerOperatorSubscriptionInstalled(ctx, loader)
+			Expect(err).NotTo(HaveOccurred(), "checking whether the operator Subscription is installed")
+			if !installed {
+				Skip("operator is not installed through an OLM Subscription")
+			}
+			olmManaged, err := operatorDeploymentManagedByOLM(ctx)
+			Expect(err).NotTo(HaveOccurred(), "checking whether the operator Deployment is managed by OLM")
+			if !olmManaged {
+				Skip("operator Deployment has 0 replicas (local-run); Subscription env changes cannot roll out")
+			}
+
+			originalAllowedNamespace, err = getSubscriptionEnvVar(ctx, loader, testutils.IstioCSRAllowedNamespaceEnvVarName)
+			Expect(err).NotTo(HaveOccurred(), "reading %s from the Subscription", testutils.IstioCSRAllowedNamespaceEnvVarName)
+
+			By("removing leftover IstioCSR CRs and operand Deployment before allowlist specs")
+			Expect(cleanupAllIstioCSROperands(ctx, loader)).NotTo(HaveOccurred())
+			// Earlier Ordered specs leave cert-manager-istio-csr behind after CR delete.
+			Expect(deleteIstioCSROperandDeployment(ctx, clientset, ns.Name)).NotTo(HaveOccurred())
+		})
+
+		AfterAll(func() {
+			By("restoring the original ISTIOCSR_ALLOWED_NAMESPACE value on the Subscription")
+			Expect(setIstioCSRAllowedNamespace(ctx, loader, originalAllowedNamespace)).To(Succeed(),
+				"restoring %s on the Subscription", testutils.IstioCSRAllowedNamespaceEnvVarName)
+			Expect(VerifyHealthyOperatorConditions(certmanageroperatorclient.OperatorV1alpha1())).To(Succeed(),
+				"operator conditions should stay healthy after restoring ISTIOCSR_ALLOWED_NAMESPACE")
+		})
+
+		It("should reject an initial IstioCSR create outside ISTIOCSR_ALLOWED_NAMESPACE", func() {
+			By("restricting ISTIOCSR_ALLOWED_NAMESPACE to a different namespace")
+			Expect(setIstioCSRAllowedNamespace(ctx, loader, disallowedNamespace)).To(Succeed(),
+				"setting %s=%s", testutils.IstioCSRAllowedNamespaceEnvVarName, disallowedNamespace)
+			Expect(VerifyHealthyOperatorConditions(certmanageroperatorclient.OperatorV1alpha1())).To(Succeed(),
+				"operator conditions should stay healthy after restricting ISTIOCSR_ALLOWED_NAMESPACE")
+
+			By("creating istiocsr.operator.openshift.io resource in a disallowed namespace")
+			loader.CreateFromFile(AssetFunc(testassets.ReadFile).WithTemplateValues(
+				istioCSRConfigForNS(ns.Name, IstioCSRConfig{}),
+			), istioCSROperandManifest, ns.Name)
+			defer loader.DeleteFromFile(AssetFunc(testassets.ReadFile).WithTemplateValues(
+				istioCSRConfigForNS(ns.Name, IstioCSRConfig{}),
+			), istioCSROperandManifest, ns.Name)
+
+			rejected := expectIstioCSRNamespaceRejected(ctx, ns.Name)
+			Expect(istioCSRIsProcessed(rejected)).To(BeFalse(),
+				"disallowed IstioCSR must not receive status.istioCSRImage")
+			Expect(istioCSRHasControllerFinalizer(rejected)).To(BeFalse(),
+				"disallowed IstioCSR must not receive the controller finalizer")
+			Eventually(func() (bool, error) {
+				return istioCSROperandDeploymentAbsent(ctx, clientset, ns.Name)
+			}, lowTimeout, fastPollInterval).Should(BeTrue(),
+				"cert-manager-istio-csr Deployment must not be created for a disallowed IstioCSR")
+		})
+
+		It("should process an allowed IstioCSR and keep reconciling after the allowed namespace changes", func() {
+			By("setting the allowed namespace to the shared test namespace")
+			Expect(setIstioCSRAllowedNamespace(ctx, loader, ns.Name)).To(Succeed(),
+				"setting %s=%s", testutils.IstioCSRAllowedNamespaceEnvVarName, ns.Name)
+			Expect(VerifyHealthyOperatorConditions(certmanageroperatorclient.OperatorV1alpha1())).To(Succeed(),
+				"operator conditions should stay healthy after setting ISTIOCSR_ALLOWED_NAMESPACE")
+
+			By("creating istiocsr.operator.openshift.io resource in an allowed namespace")
+			loader.CreateFromFile(AssetFunc(testassets.ReadFile).WithTemplateValues(
+				istioCSRConfigForNS(ns.Name, IstioCSRConfig{}),
+			), istioCSROperandManifest, ns.Name)
+			defer loader.DeleteFromFile(AssetFunc(testassets.ReadFile).WithTemplateValues(
+				istioCSRConfigForNS(ns.Name, IstioCSRConfig{}),
+			), istioCSROperandManifest, ns.Name)
+
+			expectIstioCSROperandReady(ctx, clientset, loader, ns.Name)
+			processed, err := certmanageroperatorclient.OperatorV1alpha1().IstioCSRs(ns.Name).Get(ctx, istioCSRResourceName, metav1.GetOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(istioCSRIsProcessed(processed)).To(BeTrue(),
+				"allowed IstioCSR must receive status.istioCSRImage")
+
+			By("setting ISTIOCSR_ALLOWED_NAMESPACE to a different namespace after the CR was processed")
+			Expect(setIstioCSRAllowedNamespace(ctx, loader, disallowedNamespace)).To(Succeed(),
+				"setting %s=%s", testutils.IstioCSRAllowedNamespaceEnvVarName, disallowedNamespace)
+			Expect(VerifyHealthyOperatorConditions(certmanageroperatorclient.OperatorV1alpha1())).To(Succeed(),
+				"operator conditions should stay healthy after changing ISTIOCSR_ALLOWED_NAMESPACE")
+
+			By("verifying the already-processed IstioCSR continues to reconcile")
+			expectIstioCSROperandReady(ctx, clientset, loader, ns.Name)
+			Eventually(func() (bool, error) {
+				absent, err := istioCSROperandDeploymentAbsent(ctx, clientset, ns.Name)
+				return !absent, err
+			}, lowTimeout, fastPollInterval).Should(BeTrue(),
+				"cert-manager-istio-csr Deployment must remain for a previously processed IstioCSR")
+			stillProcessed, err := certmanageroperatorclient.OperatorV1alpha1().IstioCSRs(ns.Name).Get(ctx, istioCSRResourceName, metav1.GetOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(istioCSRIsProcessed(stillProcessed)).To(BeTrue(),
+				"status.istioCSRImage must remain after the allowlist shrinks")
 		})
 	})
 

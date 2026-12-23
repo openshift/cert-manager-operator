@@ -584,6 +584,10 @@ func TestProcessReconcileRequest(t *testing.T) {
 						istiocsr1.SetNamespace("istiocsr1")
 						istiocsr2.SetNamespace("istiocsr2")
 						istiocsr3.SetNamespace("istiocsr3")
+						// Earlier peers need a reconciled image (or allowed NS) to reserve the
+						// singleton slot; gate-rejected CRs without an image are ignored.
+						istiocsr1.Status.IstioCSRImage = image
+						istiocsr2.Status.IstioCSRImage = image
 
 						istiocsr1.SetCreationTimestamp(metav1.NewTime(time.Now()))
 						istiocsr2.SetCreationTimestamp(metav1.NewTime(time.Now().Add(time.Second)))
@@ -625,6 +629,8 @@ func TestProcessReconcileRequest(t *testing.T) {
 						istiocsr1.SetNamespace("istiocsr1")
 						istiocsr2.SetNamespace("istiocsr2")
 						istiocsr3.SetNamespace("istiocsr3")
+						istiocsr1.Status.IstioCSRImage = image
+						istiocsr2.Status.IstioCSRImage = image
 
 						istiocsr1.SetCreationTimestamp(metav1.NewTime(time.Now()))
 						istiocsr2.SetCreationTimestamp(metav1.NewTime(time.Now().Add(time.Second)))
@@ -674,6 +680,8 @@ func TestProcessReconcileRequest(t *testing.T) {
 						istiocsr1.SetNamespace("istiocsr1")
 						istiocsr2.SetNamespace("istiocsr2")
 						istiocsr3.SetNamespace("istiocsr3")
+						istiocsr1.Status.IstioCSRImage = image
+						istiocsr2.Status.IstioCSRImage = image
 
 						istiocsr1.SetCreationTimestamp(metav1.NewTime(time.Now()))
 						istiocsr2.SetCreationTimestamp(metav1.NewTime(time.Now().Add(time.Second)))

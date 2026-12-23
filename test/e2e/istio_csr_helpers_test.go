@@ -8,12 +8,18 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/openshift/cert-manager-operator/api/operator/v1alpha1"
+	"github.com/openshift/cert-manager-operator/pkg/controller/istiocsr"
 	"github.com/openshift/cert-manager-operator/test/library"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes"
 )
 
@@ -21,7 +27,12 @@ type LogEntry struct {
 	CertChain []string `json:"certChain"`
 }
 
-const grpcurlLogExcerptMaxLen = 512
+const (
+	grpcurlLogExcerptMaxLen = 512
+
+	// Must match unexported controller finalizer in pkg/controller/istiocsr.
+	istioCSRControllerFinalizer = "istiocsr.openshift.operator.io/cert-manager-istio-csr-controller"
+)
 
 func formatGRPCurlLogExcerpt(logData []byte) string {
 	if len(logData) == 0 {
@@ -76,4 +87,116 @@ func expectIstioCSROperandReady(ctx context.Context, clientset *kubernetes.Clien
 	status, err := waitForIstioCSROperandReady(ctx, clientset, loader, namespace)
 	Expect(err).NotTo(HaveOccurred())
 	return status
+}
+
+// waitForIstioCSRNamespaceRejected waits until the IstioCSR reports Ready=False because its
+// namespace is outside ISTIOCSR_ALLOWED_NAMESPACE.
+func waitForIstioCSRNamespaceRejected(ctx context.Context, namespace string) (*v1alpha1.IstioCSR, error) {
+	var last *v1alpha1.IstioCSR
+	err := wait.PollUntilContextTimeout(ctx, fastPollInterval, lowTimeout, true, func(ctx context.Context) (bool, error) {
+		obj, err := certmanageroperatorclient.OperatorV1alpha1().IstioCSRs(namespace).Get(ctx, istioCSRResourceName, metav1.GetOptions{})
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				return false, nil
+			}
+			return false, err
+		}
+		last = obj
+		ready := meta.FindStatusCondition(obj.Status.Conditions, v1alpha1.Ready)
+		if ready == nil {
+			return false, nil
+		}
+		if ready.Status != metav1.ConditionFalse {
+			return false, nil
+		}
+		if !strings.Contains(ready.Message, istiocsr.IstioCSRAllowedNamespaceEnvVarName) {
+			return false, nil
+		}
+		return true, nil
+	})
+	return last, err
+}
+
+// expectIstioCSRNamespaceRejected waits for the allowlist reject status and fails the spec on error.
+func expectIstioCSRNamespaceRejected(ctx context.Context, namespace string) *v1alpha1.IstioCSR {
+	By("waiting for IstioCSR to be rejected for a disallowed namespace")
+	obj, err := waitForIstioCSRNamespaceRejected(ctx, namespace)
+	Expect(err).NotTo(HaveOccurred())
+	Expect(obj).NotTo(BeNil())
+	return obj
+}
+
+// istioCSRIsProcessed reports whether the IstioCSR has a non-empty status.istioCSRImage,
+// the sticky signal that the operator has reconciled it via the status subresource.
+func istioCSRIsProcessed(obj *v1alpha1.IstioCSR) bool {
+	if obj == nil {
+		return false
+	}
+	return obj.Status.IstioCSRImage != ""
+}
+
+// istioCSRHasControllerFinalizer reports whether the IstioCSR has the controller finalizer.
+func istioCSRHasControllerFinalizer(obj *v1alpha1.IstioCSR) bool {
+	if obj == nil {
+		return false
+	}
+	return slices.Contains(obj.GetFinalizers(), istioCSRControllerFinalizer)
+}
+
+// istioCSROperandDeploymentAbsent reports whether the cert-manager-istio-csr Deployment is absent.
+func istioCSROperandDeploymentAbsent(ctx context.Context, clientset *kubernetes.Clientset, namespace string) (bool, error) {
+	_, err := clientset.AppsV1().Deployments(namespace).Get(ctx, istioCSRGRPCServiceName, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return true, nil
+	}
+	return false, err
+}
+
+// deleteIstioCSROperandDeployment removes a leftover cert-manager-istio-csr Deployment.
+// Deleting an IstioCSR CR does not remove the operand (cleanUp is a no-op), so allowlist
+// specs that assert "Deployment must not be created" must clear leftovers first.
+func deleteIstioCSROperandDeployment(ctx context.Context, clientset *kubernetes.Clientset, namespace string) error {
+	err := clientset.AppsV1().Deployments(namespace).Delete(ctx, istioCSRGRPCServiceName, metav1.DeleteOptions{})
+	if err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("delete Deployment %s/%s: %w", namespace, istioCSRGRPCServiceName, err)
+	}
+	return wait.PollUntilContextTimeout(ctx, fastPollInterval, lowTimeout, true, func(context.Context) (bool, error) {
+		return istioCSROperandDeploymentAbsent(ctx, clientset, namespace)
+	})
+}
+
+// setIstioCSRAllowedNamespace patches the Subscription env and waits for the operator Deployment
+// to pick up the value. An empty value removes the env var.
+func setIstioCSRAllowedNamespace(ctx context.Context, loader library.DynamicResourceLoader, namespace string) error {
+	envName := istiocsr.IstioCSRAllowedNamespaceEnvVarName
+	if err := patchSubscriptionWithEnvVars(ctx, loader, map[string]string{envName: namespace}); err != nil {
+		return err
+	}
+	if namespace == "" {
+		return waitForDeploymentEnvVarRemovedAndRollout(ctx, operatorNamespace, operatorDeploymentName, envName, highTimeout)
+	}
+	return waitForDeploymentEnvVarAndRollout(ctx, operatorNamespace, operatorDeploymentName, envName, namespace, highTimeout)
+}
+
+// ensureIstioCSRAllowedNamespaceForSuite waits for ISTIOCSR_ALLOWED_NAMESPACE to appear on the
+// operator Deployment when it is OLM-managed. The caller is expected to have already patched the
+// Subscription. local-run (0 replicas) skips the rollout wait.
+func ensureIstioCSRAllowedNamespaceForSuite(ctx context.Context, loader library.DynamicResourceLoader, namespace string) {
+	installed, err := certManagerOperatorSubscriptionInstalled(ctx, loader)
+	Expect(err).NotTo(HaveOccurred(), "checking whether the operator Subscription is installed")
+	if !installed {
+		By("skipping ISTIOCSR_ALLOWED_NAMESPACE rollout wait; operator is not installed through an OLM Subscription")
+		return
+	}
+	olmManaged, err := operatorDeploymentManagedByOLM(ctx)
+	Expect(err).NotTo(HaveOccurred(), "checking whether the operator Deployment is managed by OLM")
+	if !olmManaged {
+		By("skipping ISTIOCSR_ALLOWED_NAMESPACE rollout wait; operator Deployment has 0 replicas (local-run)")
+		return
+	}
+
+	envName := istiocsr.IstioCSRAllowedNamespaceEnvVarName
+	By(fmt.Sprintf("waiting for operator deployment to pick up %s=%s", envName, namespace))
+	Expect(waitForDeploymentEnvVarAndRollout(ctx, operatorNamespace, operatorDeploymentName, envName, namespace, highTimeout)).To(Succeed(),
+		"waiting for operator deployment to pick up %s=%s", envName, namespace)
 }

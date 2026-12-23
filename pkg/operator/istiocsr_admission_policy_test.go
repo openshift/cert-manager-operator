@@ -103,6 +103,22 @@ func TestResolveIstioCSRAdmissionPolicyConfig(t *testing.T) {
 			want:      istiocsr.AdmissionPolicyConfig{APIAvailable: true, NamespacedRBACDisabled: true, OperatorUsername: defaultUsername},
 		},
 		{
+			name:      "allowed namespace env var is parsed",
+			discovery: fakeAdmissionDiscovery("validatingadmissionpolicies", "validatingadmissionpolicybindings"),
+			env:       map[string]string{istiocsr.IstioCSRAllowedNamespaceEnvVarName: "istio-system"},
+			want: istiocsr.AdmissionPolicyConfig{
+				APIAvailable:     true,
+				AllowedNamespace: "istio-system",
+				OperatorUsername: defaultUsername,
+			},
+		},
+		{
+			name:      "empty allowed namespace env var yields no namespace",
+			discovery: fakeAdmissionDiscovery("validatingadmissionpolicies", "validatingadmissionpolicybindings"),
+			env:       map[string]string{istiocsr.IstioCSRAllowedNamespaceEnvVarName: ""},
+			want:      istiocsr.AdmissionPolicyConfig{APIAvailable: true, OperatorUsername: defaultUsername},
+		},
+		{
 			name:      "invalid opt-out value keeps the policy enabled",
 			discovery: fakeAdmissionDiscovery("validatingadmissionpolicies", "validatingadmissionpolicybindings"),
 			env:       map[string]string{istiocsr.DisableIstioCSRWritePolicyEnvVarName: "maybe"},
