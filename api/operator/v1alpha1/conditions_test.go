@@ -3,6 +3,7 @@ package v1alpha1
 import (
 	"reflect"
 	"testing"
+	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -145,5 +146,41 @@ func TestSetCondition(t *testing.T) {
 				t.Errorf("SetCondition() updated: %v, conditionUpdated: %v", updated, tt.conditionUpdated)
 			}
 		})
+	}
+}
+
+func TestSetConditionMessageOnlyPreservesLastTransitionTime(t *testing.T) {
+	ltt := metav1.NewTime(metav1.Now().Add(-time.Hour))
+	cs := ConditionalStatus{
+		Conditions: []metav1.Condition{
+			{
+				Type:               Ready,
+				Status:             metav1.ConditionFalse,
+				Reason:             ReasonFailed,
+				Message:            "namespace ns is not in ISTIOCSR_ALLOWED_NAMESPACE: old-ns; istiocsr ns/default will not be processed",
+				LastTransitionTime: ltt,
+			},
+		},
+	}
+
+	newMsg := "namespace ns is not in ISTIOCSR_ALLOWED_NAMESPACE: new-ns; istiocsr ns/default will not be processed"
+	updated := cs.SetCondition(Ready, metav1.ConditionFalse, ReasonFailed, newMsg)
+	if !updated {
+		t.Fatalf("expected message-only SetCondition to report an update")
+	}
+	cond := cs.GetCondition(Ready)
+	if cond == nil {
+		t.Fatalf("expected Ready condition")
+	}
+	if cond.Message != newMsg {
+		t.Errorf("message: got %q, want %q", cond.Message, newMsg)
+	}
+	if !cond.LastTransitionTime.Equal(&ltt) {
+		t.Errorf("LastTransitionTime changed on message-only update: got %v, want %v", cond.LastTransitionTime, ltt)
+	}
+
+	updatedAgain := cs.SetCondition(Ready, metav1.ConditionFalse, ReasonFailed, newMsg)
+	if updatedAgain {
+		t.Errorf("identical message should not report an update")
 	}
 }

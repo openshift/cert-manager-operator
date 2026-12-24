@@ -63,5 +63,11 @@ func (c *ConditionalStatus) SetCondition(t string, cs metav1.ConditionStatus, re
 		condition.Message = msg
 		return true
 	}
+	// Same status/reason with a new message (e.g. updated ISTIOCSR_ALLOWED_NAMESPACE in a
+	// denial path) must still persist; do not bump LastTransitionTime for message-only edits.
+	if condition.Message != msg {
+		condition.Message = msg
+		return true
+	}
 	return false
 }

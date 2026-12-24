@@ -47,6 +47,8 @@ func init() {
 }
 
 // updateStatus is for updating the status subresource of istiocsr.openshift.operator.io.
+// It refuses to copy status onto a different object UID at the same namespace/name so a
+// stale reconcile cannot transfer status.istioCSRImage across delete/recreate.
 func (r *Reconciler) updateStatus(ctx context.Context, changed *v1alpha1.IstioCSR) error {
 	namespacedName := types.NamespacedName{Name: changed.Name, Namespace: changed.Namespace}
 	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
@@ -54,6 +56,10 @@ func (r *Reconciler) updateStatus(ctx context.Context, changed *v1alpha1.IstioCS
 		current := &v1alpha1.IstioCSR{}
 		if err := r.Get(ctx, namespacedName, current); err != nil {
 			return fmt.Errorf("failed to fetch istiocsr.openshift.operator.io %q for status update: %w", namespacedName, err)
+		}
+		if current.UID != changed.UID {
+			return fmt.Errorf("istiocsr %q was replaced (uid %q -> %q); refusing stale status update",
+				namespacedName, changed.UID, current.UID)
 		}
 		changed.Status.DeepCopyInto(&current.Status)
 
